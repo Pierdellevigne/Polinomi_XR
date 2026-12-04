@@ -6,15 +6,20 @@ import {fileURLToPath} from 'node:url';
 import {WebSocketServer, WebSocket} from 'ws';
 import type {
   ClientMessage,
+  ExerciseSyncState,
   PeerPose,
   RoomSummary,
   ServerMessage,
   SharedRoomState,
+  SpecialProductSyncState,
+  TheorySyncState,
+  WindowId,
 } from './src/shared/protocol.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
+const HTTP_PEER_TTL_MS = 30_000;
 
 const PEER_COLORS = [
   '#38bdf8',
@@ -25,18 +30,34 @@ const PEER_COLORS = [
   '#2dd4bf',
 ];
 
+function isPrivateLanIpv4(addr: string): boolean {
+  if (addr.startsWith('192.168.') || addr.startsWith('10.')) return true;
+  if (addr.startsWith('172.')) {
+    const second = Number(addr.split('.')[1]);
+    return second >= 16 && second <= 31;
+  }
+  return false;
+}
+
 function getLocalLanUrls(): string[] {
-  const urls: string[] = [];
+  const privateUrls: string[] = [];
+  const otherUrls: string[] = [];
   const interfaces = os.networkInterfaces();
   for (const entries of Object.values(interfaces)) {
     if (!entries) continue;
     for (const info of entries) {
-      if (info.family === 'IPv4' && !info.internal) {
-        urls.push(`http://${info.address}:${PORT}`);
+      if (info.family !== 'IPv4' || info.internal) continue;
+      // Ignore link-local / cloud metadata addresses (169.254.x.x)
+      if (info.address.startsWith('169.254.')) continue;
+      const url = `http://${info.address}:${PORT}`;
+      if (isPrivateLanIpv4(info.address)) {
+        privateUrls.push(url);
+      } else {
+        otherUrls.push(url);
       }
     }
   }
-  return urls.length > 0 ? urls : [`http://localhost:${PORT}`];
+  return [...privateUrls, ...otherUrls];
 }
 
 function createInitialRoomState(roomCode: string, hostPeerId: string): SharedRoomState {
@@ -81,18 +102,56 @@ function generateRoomCode(existing: Set<string>): string {
 
 interface ConnectedPeer {
   peerId: string;
-  ws: WebSocket;
+  ws: WebSocket | null;
   roomCode: string | null;
   color: string;
   pose: PeerPose;
+  lastSeenAt: number;
 }
 
 const rooms = new Map<string, SharedRoomState>();
 const peers = new Map<string, ConnectedPeer>();
 let peerCounter = 0;
 
-function sendTo(ws: WebSocket, msg: ServerMessage): void {
-  if (ws.readyState === WebSocket.OPEN) {
+function getOrCreatePeer(requestedPeerId?: string | null, ws: WebSocket | null = null): ConnectedPeer {
+  const cleaned =
+    typeof requestedPeerId === 'string' && /^[a-zA-Z0-9_-]{2,24}$/.test(requestedPeerId.trim())
+      ? requestedPeerId.trim()
+      : null;
+
+  if (cleaned) {
+    const existing = peers.get(cleaned);
+    if (existing) {
+      if (ws) existing.ws = ws;
+      existing.lastSeenAt = Date.now();
+      return existing;
+    }
+  }
+
+  peerCounter += 1;
+  const peerId = cleaned ?? `p${peerCounter}`;
+  const color = PEER_COLORS[(peerCounter - 1) % PEER_COLORS.length];
+  const peer: ConnectedPeer = {
+    peerId,
+    ws,
+    roomCode: null,
+    color,
+    lastSeenAt: Date.now(),
+    pose: {
+      peerId,
+      label: `Student ${peerCounter}`,
+      color,
+      isHost: false,
+      headPos: [0, 1.5, 0],
+      headQuat: [0, 0, 0, 1],
+    },
+  };
+  peers.set(peerId, peer);
+  return peer;
+}
+
+function sendTo(ws: WebSocket | null, msg: ServerMessage): void {
+  if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(msg));
   }
 }
@@ -159,6 +218,63 @@ function detachPeerFromRoom(peer: ConnectedPeer): void {
   broadcastRoomList();
 }
 
+function hostRoomForPeer(
+  peer: ConnectedPeer,
+  requestedCode?: string,
+  label?: string
+): {room: SharedRoomState; peers: PeerPose[]} {
+  detachPeerFromRoom(peer);
+  const requested = requestedCode?.trim().toUpperCase();
+  const code =
+    requested && requested.length >= 2 && !rooms.has(requested)
+      ? requested.slice(0, 6)
+      : generateRoomCode(new Set(rooms.keys()));
+  const room = createInitialRoomState(code, peer.peerId);
+  rooms.set(code, room);
+  peer.roomCode = code;
+  peer.pose.isHost = true;
+  peer.lastSeenAt = Date.now();
+  if (label) peer.pose.label = label;
+
+  const roomPeers = getRoomPeers(code);
+  sendTo(peer.ws, {
+    type: 'room:joined',
+    room,
+    peers: roomPeers,
+    isHost: true,
+  });
+  broadcastRoomList();
+  return {room, peers: roomPeers};
+}
+
+function joinRoomForPeer(
+  peer: ConnectedPeer,
+  roomCode: string,
+  label?: string
+): {room: SharedRoomState; peers: PeerPose[]; isHost: boolean} | {error: string} {
+  const code = roomCode.trim().toUpperCase();
+  const room = rooms.get(code);
+  if (!room) {
+    return {error: `Room "${code}" not found on this Wi-Fi network.`};
+  }
+  detachPeerFromRoom(peer);
+  peer.roomCode = code;
+  peer.pose.isHost = room.hostPeerId === peer.peerId;
+  peer.lastSeenAt = Date.now();
+  if (label) peer.pose.label = label;
+
+  const roomPeers = getRoomPeers(code);
+  sendTo(peer.ws, {
+    type: 'room:joined',
+    room,
+    peers: roomPeers,
+    isHost: peer.pose.isHost,
+  });
+  broadcastToRoom(code, {type: 'peers:sync', peers: roomPeers}, peer.peerId);
+  broadcastRoomList();
+  return {room, peers: roomPeers, isHost: peer.pose.isHost};
+}
+
 async function startServer(): Promise<void> {
   const app = express();
   app.use(express.json());
@@ -173,6 +289,170 @@ async function startServer(): Promise<void> {
 
   app.get('/api/rooms', (_req, res) => {
     res.json({rooms: getRoomSummaries()});
+  });
+
+  app.post('/api/rooms/host', (req, res) => {
+    const {peerId, roomCode, label} = (req.body ?? {}) as {
+      peerId?: string;
+      roomCode?: string;
+      label?: string;
+    };
+    const peer = getOrCreatePeer(peerId, null);
+    const {room, peers: roomPeers} = hostRoomForPeer(peer, roomCode, label);
+    res.json({
+      peerId: peer.peerId,
+      color: peer.color,
+      lanUrls: getLocalLanUrls(),
+      room,
+      peers: roomPeers,
+      isHost: true,
+      rooms: getRoomSummaries(),
+    });
+  });
+
+  app.post('/api/rooms/join', (req, res) => {
+    const {peerId, roomCode, label} = (req.body ?? {}) as {
+      peerId?: string;
+      roomCode?: string;
+      label?: string;
+    };
+    if (!roomCode || typeof roomCode !== 'string' || !roomCode.trim()) {
+      res.status(400).json({error: 'Please enter a valid room code.'});
+      return;
+    }
+    const peer = getOrCreatePeer(peerId, null);
+    const result = joinRoomForPeer(peer, roomCode, label);
+    if ('error' in result) {
+      res.status(404).json({error: result.error, rooms: getRoomSummaries()});
+      return;
+    }
+    res.json({
+      peerId: peer.peerId,
+      color: peer.color,
+      lanUrls: getLocalLanUrls(),
+      room: result.room,
+      peers: result.peers,
+      isHost: result.isHost,
+      rooms: getRoomSummaries(),
+    });
+  });
+
+  app.post('/api/rooms/leave', (req, res) => {
+    const {peerId} = (req.body ?? {}) as {peerId?: string};
+    const peer = peerId ? peers.get(peerId) : undefined;
+    if (peer) {
+      detachPeerFromRoom(peer);
+    }
+    res.json({ok: true, rooms: getRoomSummaries()});
+  });
+
+  app.get('/api/rooms/:code', (req, res) => {
+    const code = req.params.code.trim().toUpperCase();
+    const room = rooms.get(code);
+    if (!room) {
+      res.status(404).json({
+        error: `Room "${code}" has ended.`,
+        rooms: getRoomSummaries(),
+      });
+      return;
+    }
+    const peerId = typeof req.query.peerId === 'string' ? req.query.peerId : '';
+    const peer = peerId ? peers.get(peerId) : undefined;
+    if (peer && peer.roomCode === code) {
+      peer.lastSeenAt = Date.now();
+    }
+    res.json({
+      room,
+      peers: getRoomPeers(code),
+      isHost: Boolean(peer && room.hostPeerId === peer.peerId),
+      rooms: getRoomSummaries(),
+    });
+  });
+
+  app.post('/api/rooms/:code/state', (req, res) => {
+    const code = req.params.code.trim().toUpperCase();
+    const room = rooms.get(code);
+    if (!room) {
+      res.status(404).json({error: `Room "${code}" not found.`});
+      return;
+    }
+    const {peerId, patchType, payload} = (req.body ?? {}) as {
+      peerId?: string;
+      patchType?: 'window' | 'theory' | 'special' | 'exercise';
+      payload?: unknown;
+    };
+    const peer = peerId ? peers.get(peerId) : undefined;
+    if (peer) peer.lastSeenAt = Date.now();
+
+    if (patchType === 'window') {
+      room.activeWindow = payload as WindowId;
+      room.updatedAt = Date.now();
+      broadcastToRoom(room.roomCode, {type: 'state:sync', room}, peerId);
+      broadcastRoomList();
+    } else if (patchType === 'theory') {
+      room.theory = payload as TheorySyncState;
+      room.updatedAt = Date.now();
+      broadcastToRoom(room.roomCode, {type: 'state:sync', room}, peerId);
+    } else if (patchType === 'special') {
+      room.special = payload as SpecialProductSyncState;
+      room.updatedAt = Date.now();
+      broadcastToRoom(room.roomCode, {type: 'state:sync', room}, peerId);
+    } else if (patchType === 'exercise') {
+      room.exercise = payload as ExerciseSyncState;
+      room.updatedAt = Date.now();
+      broadcastToRoom(room.roomCode, {type: 'state:sync', room}, peerId);
+    }
+    res.json({room});
+  });
+
+  app.post('/api/rooms/:code/align', (req, res) => {
+    const code = req.params.code.trim().toUpperCase();
+    const room = rooms.get(code);
+    if (!room) {
+      res.status(404).json({error: `Room "${code}" not found.`});
+      return;
+    }
+    const {peerId} = (req.body ?? {}) as {peerId?: string};
+    const peer = peerId ? peers.get(peerId) : undefined;
+    if (peer) peer.lastSeenAt = Date.now();
+
+    room.alignmentVersion += 1;
+    room.updatedAt = Date.now();
+    broadcastToRoom(room.roomCode, {
+      type: 'align:trigger',
+      alignmentVersion: room.alignmentVersion,
+      fromPeerId: peerId ?? '',
+    });
+    res.json({alignmentVersion: room.alignmentVersion});
+  });
+
+  app.post('/api/rooms/:code/pose', (req, res) => {
+    const code = req.params.code.trim().toUpperCase();
+    const room = rooms.get(code);
+    if (!room) {
+      res.status(404).json({error: `Room "${code}" not found.`});
+      return;
+    }
+    const {peerId, pose} = (req.body ?? {}) as {
+      peerId?: string;
+      pose?: Omit<PeerPose, 'peerId' | 'color' | 'isHost'>;
+    };
+    const peer = peerId ? peers.get(peerId) : undefined;
+    if (peer && peer.roomCode === code && pose) {
+      peer.lastSeenAt = Date.now();
+      peer.pose = {
+        ...pose,
+        peerId: peer.peerId,
+        color: peer.color,
+        isHost: room.hostPeerId === peer.peerId,
+      };
+      broadcastToRoom(
+        room.roomCode,
+        {type: 'peers:sync', peers: getRoomPeers(room.roomCode)},
+        peer.peerId
+      );
+    }
+    res.json({peers: getRoomPeers(code)});
   });
 
   if (IS_PROD) {
@@ -192,30 +472,21 @@ async function startServer(): Promise<void> {
   const server = http.createServer(app);
   const wss = new WebSocketServer({server, path: '/ws'});
 
-  wss.on('connection', (ws) => {
-    peerCounter += 1;
-    const peerId = `p${peerCounter}`;
-    const color = PEER_COLORS[(peerCounter - 1) % PEER_COLORS.length];
-    const peer: ConnectedPeer = {
-      peerId,
-      ws,
-      roomCode: null,
-      color,
-      pose: {
-        peerId,
-        label: `Student ${peerCounter}`,
-        color,
-        isHost: false,
-        headPos: [0, 1.5, 0],
-        headQuat: [0, 0, 0, 1],
-      },
-    };
-    peers.set(peerId, peer);
+  wss.on('connection', (ws, req) => {
+    let requestedPeerId: string | null = null;
+    try {
+      const reqUrl = new URL(req.url || '/ws', 'http://localhost');
+      requestedPeerId = reqUrl.searchParams.get('peerId');
+    } catch {
+      requestedPeerId = null;
+    }
+
+    let peer = getOrCreatePeer(requestedPeerId, ws);
 
     sendTo(ws, {
       type: 'session:welcome',
-      peerId,
-      color,
+      peerId: peer.peerId,
+      color: peer.color,
       lanUrls: getLocalLanUrls(),
     });
     sendTo(ws, {type: 'room:list', rooms: getRoomSummaries()});
@@ -228,57 +499,41 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      peer.lastSeenAt = Date.now();
+
+      if (msg.type === 'session:identify') {
+        const nextPeer = getOrCreatePeer(msg.peerId, ws);
+        if (nextPeer !== peer) {
+          if (peer.roomCode) detachPeerFromRoom(peer);
+          if (peer.ws === ws) peer.ws = null;
+          peers.delete(peer.peerId);
+          peer = nextPeer;
+        }
+        sendTo(ws, {
+          type: 'session:welcome',
+          peerId: peer.peerId,
+          color: peer.color,
+          lanUrls: getLocalLanUrls(),
+        });
+        sendTo(ws, {type: 'room:list', rooms: getRoomSummaries()});
+        return;
+      }
+
       if (msg.type === 'room:list') {
         sendTo(ws, {type: 'room:list', rooms: getRoomSummaries()});
         return;
       }
 
       if (msg.type === 'room:host') {
-        detachPeerFromRoom(peer);
-        const requested = msg.roomCode?.trim().toUpperCase();
-        const code =
-          requested && requested.length >= 2 && !rooms.has(requested)
-            ? requested.slice(0, 6)
-            : generateRoomCode(new Set(rooms.keys()));
-        const room = createInitialRoomState(code, peerId);
-        rooms.set(code, room);
-        peer.roomCode = code;
-        peer.pose.isHost = true;
-        if (msg.label) peer.pose.label = msg.label;
-
-        sendTo(ws, {
-          type: 'room:joined',
-          room,
-          peers: getRoomPeers(code),
-          isHost: true,
-        });
-        broadcastRoomList();
+        hostRoomForPeer(peer, msg.roomCode, msg.label);
         return;
       }
 
       if (msg.type === 'room:join') {
-        const code = msg.roomCode.trim().toUpperCase();
-        const room = rooms.get(code);
-        if (!room) {
-          sendTo(ws, {
-            type: 'room:error',
-            message: `Room "${code}" not found on this Wi-Fi network.`,
-          });
-          return;
+        const result = joinRoomForPeer(peer, msg.roomCode, msg.label);
+        if ('error' in result) {
+          sendTo(ws, {type: 'room:error', message: result.error});
         }
-        detachPeerFromRoom(peer);
-        peer.roomCode = code;
-        peer.pose.isHost = room.hostPeerId === peerId;
-        if (msg.label) peer.pose.label = msg.label;
-
-        sendTo(ws, {
-          type: 'room:joined',
-          room,
-          peers: getRoomPeers(code),
-          isHost: peer.pose.isHost,
-        });
-        broadcastToRoom(code, {type: 'peers:sync', peers: getRoomPeers(code)}, peerId);
-        broadcastRoomList();
         return;
       }
 
@@ -294,48 +549,63 @@ async function startServer(): Promise<void> {
       if (msg.type === 'state:window') {
         room.activeWindow = msg.activeWindow;
         room.updatedAt = Date.now();
-        broadcastToRoom(room.roomCode, {type: 'state:sync', room}, peerId);
+        broadcastToRoom(room.roomCode, {type: 'state:sync', room}, peer.peerId);
         broadcastRoomList();
       } else if (msg.type === 'state:theory') {
         room.theory = msg.theory;
         room.updatedAt = Date.now();
-        broadcastToRoom(room.roomCode, {type: 'state:sync', room}, peerId);
+        broadcastToRoom(room.roomCode, {type: 'state:sync', room}, peer.peerId);
       } else if (msg.type === 'state:special') {
         room.special = msg.special;
         room.updatedAt = Date.now();
-        broadcastToRoom(room.roomCode, {type: 'state:sync', room}, peerId);
+        broadcastToRoom(room.roomCode, {type: 'state:sync', room}, peer.peerId);
       } else if (msg.type === 'state:exercise') {
         room.exercise = msg.exercise;
         room.updatedAt = Date.now();
-        broadcastToRoom(room.roomCode, {type: 'state:sync', room}, peerId);
+        broadcastToRoom(room.roomCode, {type: 'state:sync', room}, peer.peerId);
       } else if (msg.type === 'align:broadcast') {
         room.alignmentVersion += 1;
         room.updatedAt = Date.now();
         broadcastToRoom(room.roomCode, {
           type: 'align:trigger',
           alignmentVersion: room.alignmentVersion,
-          fromPeerId: peerId,
+          fromPeerId: peer.peerId,
         });
       } else if (msg.type === 'pose:update') {
         peer.pose = {
           ...msg.pose,
-          peerId,
+          peerId: peer.peerId,
           color: peer.color,
-          isHost: room.hostPeerId === peerId,
+          isHost: room.hostPeerId === peer.peerId,
         };
         broadcastToRoom(
           room.roomCode,
           {type: 'peers:sync', peers: getRoomPeers(room.roomCode)},
-          peerId
+          peer.peerId
         );
       }
     });
 
     ws.on('close', () => {
-      detachPeerFromRoom(peer);
-      peers.delete(peerId);
+      if (peer.ws === ws) {
+        peer.ws = null;
+        // Give a 6s grace window so tabs falling back to HTTP polling keep their room,
+        // while closed tabs are cleaned up promptly by the sweep.
+        peer.lastSeenAt = Date.now() - (HTTP_PEER_TTL_MS - 6000);
+      }
     });
   });
+
+  // Periodically prune stale HTTP-only peers that stopped polling
+  setInterval(() => {
+    const now = Date.now();
+    for (const peer of [...peers.values()]) {
+      if ((!peer.ws || peer.ws.readyState !== WebSocket.OPEN) && now - peer.lastSeenAt > HTTP_PEER_TTL_MS) {
+        detachPeerFromRoom(peer);
+        peers.delete(peer.peerId);
+      }
+    }
+  }, 10_000);
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`PolySpace XR listening on http://0.0.0.0:${PORT}`);

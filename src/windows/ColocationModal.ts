@@ -5,21 +5,30 @@ import {getBundle, type LanguageCode} from '../i18n/translations.ts';
 import {EDU_PALETTE, EduButton} from '../ui/eduTheme.ts';
 
 export interface ColocationDrawerCallbacks {
-  onHostRoom: () => void;
-  onJoinRoom: (code: string) => void;
-  onLeaveRoom: () => void;
+  onHostRoom: () => Promise<void> | void;
+  onJoinRoom: (code: string) => Promise<void> | void;
+  onLeaveRoom: () => Promise<void> | void;
   onAlignMyView: () => void;
   onAlignAllViews: () => void;
-  onRefreshRooms: () => void;
+  onRefreshRooms: () => Promise<void> | void;
+}
+
+function setElementVisible(el: xb.UIElement, visible: boolean): void {
+  el.visible = visible;
+  el.style.display = visible ? 'flex' : 'none';
 }
 
 export class ColocationModal extends xb.Script {
   public readonly card: xb.UICard;
+  private callbacks: ColocationDrawerCallbacks;
   private lang: LanguageCode = 'en';
   private transition!: xb.VisibilityTransition;
   private headerText!: xb.UIText;
   private closeBtn!: EduButton;
   private statusText!: xb.UIText;
+  private roomBannerPanel!: xb.UIPanel;
+  private roomCodeDisplayText!: xb.UIText;
+  private roomBannerSubText!: xb.UIText;
   private lanUrlText!: xb.UIText;
   private roomsText!: xb.UIText;
   private codeInput!: xb.UITextInput;
@@ -43,14 +52,49 @@ export class ColocationModal extends xb.Script {
 
   constructor(callbacks: ColocationDrawerCallbacks) {
     super();
+    this.callbacks = callbacks;
 
     const t = getBundle(this.lang).colocation;
     this.statusText = new xb.UIText({
       text: t.soloDefault,
       style: {fontSize: 16, fontWeight: 'bold', color: EDU_PALETTE.titleText},
     });
+
+    this.roomCodeDisplayText = new xb.UIText({
+      text: 'ROOM CODE: ----',
+      style: {
+        fontSize: 24,
+        fontWeight: 'bold',
+        color: EDU_PALETTE.successText,
+        textAlign: 'center',
+      },
+    });
+    this.roomBannerSubText = new xb.UIText({
+      text: t.noOtherRooms,
+      style: {
+        fontSize: 13,
+        color: EDU_PALETTE.secondaryText,
+        textAlign: 'center',
+      },
+    });
+    this.roomBannerPanel = new xb.UIPanel({
+      style: {
+        width: '100%',
+        flexDirection: 'column',
+        alignItems: 'center',
+        gap: 4,
+        padding: 12,
+        borderRadius: 14,
+        backgroundColor: '#064e3b',
+        borderColor: EDU_PALETTE.successText,
+        borderWidth: 2,
+      },
+      children: [this.roomCodeDisplayText, this.roomBannerSubText],
+    });
+    setElementVisible(this.roomBannerPanel, false);
+
     this.lanUrlText = new xb.UIText({
-      text: `${t.questUrlPrefix} …`,
+      text: `${t.questUrlPrefix} ${typeof window !== 'undefined' ? window.location.origin : '…'}`,
       style: {fontSize: 14, color: EDU_PALETTE.secondaryText},
     });
     this.roomsText = new xb.UIText({
@@ -81,7 +125,8 @@ export class ColocationModal extends xb.Script {
       style: {flexGrow: 1},
       onClick: () => {
         soundFX.playSnap();
-        callbacks.onHostRoom();
+        this.setPendingHost();
+        void callbacks.onHostRoom();
       },
     });
     this.joinBtn = new EduButton({
@@ -93,7 +138,13 @@ export class ColocationModal extends xb.Script {
         const code = this.codeInput.value.trim().toUpperCase();
         if (code) {
           soundFX.playSnap();
-          callbacks.onJoinRoom(code);
+          void callbacks.onJoinRoom(code);
+        } else if (this.firstDiscoveredRoomCode) {
+          soundFX.playSnap();
+          void callbacks.onJoinRoom(this.firstDiscoveredRoomCode);
+        } else {
+          soundFX.playTip();
+          this.setError(getBundle(this.lang).colocation.emptyCodeHint);
         }
       },
     });
@@ -105,11 +156,11 @@ export class ColocationModal extends xb.Script {
       onClick: () => {
         if (this.firstDiscoveredRoomCode) {
           soundFX.playSnap();
-          callbacks.onJoinRoom(this.firstDiscoveredRoomCode);
+          void callbacks.onJoinRoom(this.firstDiscoveredRoomCode);
         }
       },
     });
-    this.quickJoinBtn.visible = false;
+    setElementVisible(this.quickJoinBtn, false);
 
     this.leaveBtn = new EduButton({
       text: t.leaveRoom,
@@ -118,16 +169,19 @@ export class ColocationModal extends xb.Script {
       style: {flexGrow: 1},
       onClick: () => {
         soundFX.playSnap();
-        callbacks.onLeaveRoom();
+        void callbacks.onLeaveRoom();
       },
     });
-    this.leaveBtn.visible = false;
+    setElementVisible(this.leaveBtn, false);
 
     this.refreshBtn = new EduButton({
       text: t.refresh,
       icon: 'refresh',
       variant: 'default',
-      onClick: () => callbacks.onRefreshRooms(),
+      onClick: () => {
+        soundFX.playSnap();
+        void callbacks.onRefreshRooms();
+      },
     });
     this.alignMyViewBtn = new EduButton({
       text: t.alignMyView,
@@ -149,7 +203,7 @@ export class ColocationModal extends xb.Script {
         callbacks.onAlignAllViews();
       },
     });
-    this.alignAllBtn.visible = false;
+    setElementVisible(this.alignAllBtn, false);
 
     this.headerText = new xb.UIText({
       text: t.header,
@@ -168,7 +222,7 @@ export class ColocationModal extends xb.Script {
       edge: true,
       style: {
         flexDirection: 'column',
-        gap: 12,
+        gap: 11,
         padding: 18,
         backgroundColor: EDU_PALETTE.cardBg,
         borderColor: EDU_PALETTE.modalBorder,
@@ -185,6 +239,7 @@ export class ColocationModal extends xb.Script {
           children: [this.headerText, this.closeBtn],
         }),
         this.statusText,
+        this.roomBannerPanel,
         this.lanUrlText,
         new xb.UIPanel({
           style: {width: '100%', flexDirection: 'row', gap: 8},
@@ -203,19 +258,31 @@ export class ColocationModal extends xb.Script {
         }),
       ],
     });
-    this.card.position.set(0.24, 1.46, -0.98);
+    this.card.position.set(0.24, 1.46, -0.92);
     this.card.visible = false;
     this.transition = new xb.VisibilityTransition({duration: 0.22});
     this.card.add(this.transition);
     this.add(this.card);
   }
 
+  private setPendingHost(): void {
+    const t = getBundle(this.lang).colocation;
+    this.statusText.text = t.creatingRoom;
+    this.statusText.style.color = EDU_PALETTE.headerAccent;
+    this.hostBtn.setDisabledState(true);
+  }
+
   toggle(): void {
+    const opening = !this.card.visible;
     this.transition.toggle();
+    if (opening) {
+      void this.callbacks.onRefreshRooms();
+    }
   }
 
   show(): void {
     this.transition.show();
+    void this.callbacks.onRefreshRooms();
   }
 
   hide(): void {
@@ -225,29 +292,41 @@ export class ColocationModal extends xb.Script {
   setLanUrls(urls: string[]): void {
     this.latestUrls = urls;
     const t = getBundle(this.lang).colocation;
-    this.lanUrlText.text = `${t.questUrlPrefix} ${urls[0] ?? window.location.origin}`;
+    const bestUrl = urls[0] || (typeof window !== 'undefined' ? window.location.origin : '…');
+    this.lanUrlText.text = `${t.questUrlPrefix} ${bestUrl}`;
   }
 
   setConnectionState(connected: boolean, roomCode: string | null, isHost: boolean, peerCount: number): void {
     this.latestConn = {connected, roomCode, isHost, peerCount};
     const t = getBundle(this.lang).colocation;
-    if (!connected) {
+    this.hostBtn.setDisabledState(false);
+
+    if (!connected && !roomCode) {
       this.statusText.text = t.connecting;
+      this.statusText.style.color = EDU_PALETTE.secondaryText;
+      setElementVisible(this.roomBannerPanel, false);
+      setElementVisible(this.hostBtn, true);
+      setElementVisible(this.leaveBtn, false);
+      setElementVisible(this.alignAllBtn, false);
       return;
     }
     if (!roomCode) {
       this.statusText.text = t.connectedSolo;
       this.statusText.style.color = EDU_PALETTE.titleText;
-      this.hostBtn.visible = true;
-      this.leaveBtn.visible = false;
-      this.alignAllBtn.visible = false;
+      setElementVisible(this.roomBannerPanel, false);
+      setElementVisible(this.hostBtn, true);
+      setElementVisible(this.leaveBtn, false);
+      setElementVisible(this.alignAllBtn, false);
     } else {
       const role = isHost ? t.hostRole : t.guestRole;
       this.statusText.text = t.roomStatus(roomCode, role, peerCount);
       this.statusText.style.color = EDU_PALETTE.successText;
-      this.hostBtn.visible = false;
-      this.leaveBtn.visible = true;
-      this.alignAllBtn.visible = true;
+      this.roomCodeDisplayText.text = t.roomCodeBanner(roomCode);
+      this.roomBannerSubText.text = t.sharingRoom(roomCode);
+      setElementVisible(this.roomBannerPanel, true);
+      setElementVisible(this.hostBtn, false);
+      setElementVisible(this.leaveBtn, true);
+      setElementVisible(this.alignAllBtn, true);
     }
   }
 
@@ -259,18 +338,19 @@ export class ColocationModal extends xb.Script {
       this.roomsText.text = currentRoomCode
         ? t.sharingRoom(currentRoomCode)
         : t.noOtherRooms;
-      this.quickJoinBtn.visible = false;
+      setElementVisible(this.quickJoinBtn, false);
       this.firstDiscoveredRoomCode = '';
     } else {
       const listStr = others.map((r) => `${r.roomCode} (${r.peerCount})`).join(', ');
       this.roomsText.text = t.activeRooms(listStr);
       this.firstDiscoveredRoomCode = others[0].roomCode;
       this.quickJoinBtn.setText(t.joinRoomBtn(others[0].roomCode, others[0].peerCount));
-      this.quickJoinBtn.visible = true;
+      setElementVisible(this.quickJoinBtn, true);
     }
   }
 
   setError(message: string): void {
+    this.hostBtn.setDisabledState(false);
     this.statusText.text = message;
     this.statusText.style.color = EDU_PALETTE.errorText;
   }

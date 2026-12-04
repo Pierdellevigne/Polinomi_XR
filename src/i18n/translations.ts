@@ -128,6 +128,9 @@ export interface TranslationBundle {
     alignMyView: string;
     alignAllHeadsets: string;
     roomPlaceholder: string;
+    creatingRoom: string;
+    roomCodeBanner: (code: string) => string;
+    emptyCodeHint: string;
   };
 }
 
@@ -357,6 +360,9 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationBundle> = {
       alignMyView: 'Align My View',
       alignAllHeadsets: 'Align All Headsets',
       roomPlaceholder: 'Enter room code (e.g. A4B2)',
+      creatingRoom: 'Creating Wi-Fi room…',
+      roomCodeBanner: (code) => `ROOM CODE: ${code}`,
+      emptyCodeHint: 'Enter a room code (e.g. A4B2) or tap a discovered room.',
     },
   },
   it: {
@@ -584,6 +590,9 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationBundle> = {
       alignMyView: 'Allinea la Mia Vista',
       alignAllHeadsets: 'Allinea Tutti i Visori',
       roomPlaceholder: 'Codice stanza (es. A4B2)',
+      creatingRoom: 'Creazione stanza Wi-Fi…',
+      roomCodeBanner: (code) => `CODICE STANZA: ${code}`,
+      emptyCodeHint: 'Inserisci un codice stanza (es. A4B2) o tocca una stanza attiva.',
     },
   },
   es: {
@@ -811,6 +820,9 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationBundle> = {
       alignMyView: 'Alinear Mi Vista',
       alignAllHeadsets: 'Alinear Todos',
       roomPlaceholder: 'Código de sala (ej. A4B2)',
+      creatingRoom: 'Creando sala Wi-Fi…',
+      roomCodeBanner: (code) => `CÓDIGO DE SALA: ${code}`,
+      emptyCodeHint: 'Introduce un código (ej. A4B2) o toca una sala activa.',
     },
   },
   fr: {
@@ -1038,6 +1050,9 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationBundle> = {
       alignMyView: 'Aligner Ma Vue',
       alignAllHeadsets: 'Aligner Tous',
       roomPlaceholder: 'Code salle (ex. A4B2)',
+      creatingRoom: 'Création de la salle Wi-Fi…',
+      roomCodeBanner: (code) => `CODE SALLE : ${code}`,
+      emptyCodeHint: 'Entrez un code salle (ex. A4B2) ou choisissez une salle active.',
     },
   },
   de: {
@@ -1265,6 +1280,9 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationBundle> = {
       alignMyView: 'Meine Ansicht',
       alignAllHeadsets: 'Alle Ausrichten',
       roomPlaceholder: 'Raumcode (z.B. A4B2)',
+      creatingRoom: 'WLAN-Raum wird erstellt…',
+      roomCodeBanner: (code) => `RAUMCODE: ${code}`,
+      emptyCodeHint: 'Gib einen Raumcode ein (z.B. A4B2) oder wähle einen aktiven Raum.',
     },
   },
   pt: {
@@ -1492,6 +1510,9 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationBundle> = {
       alignMyView: 'Alinhar Minha Vista',
       alignAllHeadsets: 'Alinhar Todos',
       roomPlaceholder: 'Código da sala (ex. A4B2)',
+      creatingRoom: 'Criando sala Wi-Fi…',
+      roomCodeBanner: (code) => `CÓDIGO DA SALA: ${code}`,
+      emptyCodeHint: 'Digite um código (ex. A4B2) ou toque em uma sala ativa.',
     },
   },
 };

@@ -94,8 +94,8 @@ export class PolyLabScene extends xb.Script {
     this.colocationModal = new ColocationModal({
       onHostRoom: () => this.colocation.hostRoom(),
       onJoinRoom: (code) => this.colocation.joinRoom(code),
-      onLeaveRoom: () => {
-        this.colocation.leaveRoom();
+      onLeaveRoom: async () => {
+        await this.colocation.leaveRoom();
         this.peerAvatars.clearAll();
         this.peerCount = 1;
         this.updateColocationUI();
@@ -115,7 +115,7 @@ export class PolyLabScene extends xb.Script {
     });
     this.sharedRoot.add(this.languageModal);
 
-    // Real WebSocket Co-Location Client over local Wi-Fi
+    // Real WebSocket + HTTP Fallback Co-Location Client over local Wi-Fi
     this.colocation = new ColocationClient({
       onConnectionChange: () => this.updateColocationUI(),
       onWelcome: (_peerId, lanUrls) => {
@@ -125,17 +125,16 @@ export class PolyLabScene extends xb.Script {
       onRoomsUpdated: (rooms) => {
         this.colocationModal.setRooms(rooms, this.colocation.roomCode);
       },
-      onRoomJoined: (room, peers, isHost) => {
+      onRoomJoined: (room, peers) => {
+        soundFX.playSuccess();
         this.peerCount = peers.length;
         this.peerAvatars.syncPeers(peers, this.colocation.peerId);
         this.applySharedRoomState(room);
         this.updateColocationUI();
-        if (isHost) {
-          this.colocationModal.setRooms(
-            this.colocation.availableRooms,
-            room.roomCode
-          );
-        }
+        this.colocationModal.setRooms(
+          this.colocation.availableRooms,
+          room.roomCode
+        );
       },
       onStateSync: (room) => {
         this.applySharedRoomState(room);

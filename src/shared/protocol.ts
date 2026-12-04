@@ -69,6 +69,7 @@ export interface RoomSummary {
 }
 
 export type ClientMessage =
+  | { type: 'session:identify'; peerId: string }
   | { type: 'room:host'; roomCode?: string; label?: string }
   | { type: 'room:join'; roomCode: string; label?: string }
   | { type: 'room:leave' }
