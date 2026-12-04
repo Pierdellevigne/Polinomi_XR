@@ -90,12 +90,12 @@ export class PolyLabScene extends xb.Script {
 
     this.sharedRoot.add(this.theoryWindow, this.specialWindow, this.exerciseWindow);
 
-    // Co-location Wi-Fi Drawer
+    // Co-location P2P Drawer (PeerJS)
     this.colocationModal = new ColocationModal({
-      onHostRoom: () => this.colocation.hostRoom(),
+      onHostRoom: (customCode) => this.colocation.hostRoom(customCode),
       onJoinRoom: (code) => this.colocation.joinRoom(code),
-      onLeaveRoom: async () => {
-        await this.colocation.leaveRoom();
+      onLeaveRoom: () => {
+        this.colocation.leaveRoom();
         this.peerAvatars.clearAll();
         this.peerCount = 1;
         this.updateColocationUI();
@@ -115,7 +115,7 @@ export class PolyLabScene extends xb.Script {
     });
     this.sharedRoot.add(this.languageModal);
 
-    // Real WebSocket + HTTP Fallback Co-Location Client over local Wi-Fi
+    // PeerJS WebRTC Co-Location Client (works with or without a server)
     this.colocation = new ColocationClient({
       onConnectionChange: () => this.updateColocationUI(),
       onWelcome: (_peerId, lanUrls) => {
@@ -158,6 +158,17 @@ export class PolyLabScene extends xb.Script {
 
     this.setActiveWindow('theory', false);
     this.applyLanguage(this.lang);
+
+    const roomParam =
+      typeof window !== 'undefined'
+        ? new URLSearchParams(window.location.search).get('room')
+        : null;
+    if (roomParam && roomParam.trim().length >= 2) {
+      const cleaned = roomParam.trim().toUpperCase();
+      this.colocationModal.setCodeInput(cleaned);
+      this.colocationModal.show();
+      this.colocation.joinRoom(cleaned);
+    }
   }
 
   private detectInitialLanguage(): LanguageCode {

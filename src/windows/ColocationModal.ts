@@ -5,12 +5,12 @@ import {getBundle, type LanguageCode} from '../i18n/translations.ts';
 import {EDU_PALETTE, EduButton} from '../ui/eduTheme.ts';
 
 export interface ColocationDrawerCallbacks {
-  onHostRoom: () => Promise<void> | void;
-  onJoinRoom: (code: string) => Promise<void> | void;
-  onLeaveRoom: () => Promise<void> | void;
+  onHostRoom: (customCode?: string) => void;
+  onJoinRoom: (code: string) => void;
+  onLeaveRoom: () => void;
   onAlignMyView: () => void;
   onAlignAllViews: () => void;
-  onRefreshRooms: () => Promise<void> | void;
+  onRefreshRooms: () => void;
 }
 
 function setElementVisible(el: xb.UIElement, visible: boolean): void {
@@ -43,7 +43,7 @@ export class ColocationModal extends xb.Script {
 
   private latestUrls: string[] = [];
   private latestConn = {
-    connected: false,
+    connected: true,
     roomCode: null as string | null,
     isHost: false,
     peerCount: 1,
@@ -56,7 +56,7 @@ export class ColocationModal extends xb.Script {
 
     const t = getBundle(this.lang).colocation;
     this.statusText = new xb.UIText({
-      text: t.soloDefault,
+      text: t.connectedSolo,
       style: {fontSize: 16, fontWeight: 'bold', color: EDU_PALETTE.titleText},
     });
 
@@ -126,7 +126,8 @@ export class ColocationModal extends xb.Script {
       onClick: () => {
         soundFX.playSnap();
         this.setPendingHost();
-        void callbacks.onHostRoom();
+        const customCode = this.codeInput.value.trim().toUpperCase();
+        callbacks.onHostRoom(customCode || undefined);
       },
     });
     this.joinBtn = new EduButton({
@@ -138,10 +139,12 @@ export class ColocationModal extends xb.Script {
         const code = this.codeInput.value.trim().toUpperCase();
         if (code) {
           soundFX.playSnap();
-          void callbacks.onJoinRoom(code);
+          this.setPendingJoin(code);
+          callbacks.onJoinRoom(code);
         } else if (this.firstDiscoveredRoomCode) {
           soundFX.playSnap();
-          void callbacks.onJoinRoom(this.firstDiscoveredRoomCode);
+          this.setPendingJoin(this.firstDiscoveredRoomCode);
+          callbacks.onJoinRoom(this.firstDiscoveredRoomCode);
         } else {
           soundFX.playTip();
           this.setError(getBundle(this.lang).colocation.emptyCodeHint);
@@ -156,7 +159,8 @@ export class ColocationModal extends xb.Script {
       onClick: () => {
         if (this.firstDiscoveredRoomCode) {
           soundFX.playSnap();
-          void callbacks.onJoinRoom(this.firstDiscoveredRoomCode);
+          this.setPendingJoin(this.firstDiscoveredRoomCode);
+          callbacks.onJoinRoom(this.firstDiscoveredRoomCode);
         }
       },
     });
@@ -169,7 +173,7 @@ export class ColocationModal extends xb.Script {
       style: {flexGrow: 1},
       onClick: () => {
         soundFX.playSnap();
-        void callbacks.onLeaveRoom();
+        callbacks.onLeaveRoom();
       },
     });
     setElementVisible(this.leaveBtn, false);
@@ -180,7 +184,7 @@ export class ColocationModal extends xb.Script {
       variant: 'default',
       onClick: () => {
         soundFX.playSnap();
-        void callbacks.onRefreshRooms();
+        callbacks.onRefreshRooms();
       },
     });
     this.alignMyViewBtn = new EduButton({
@@ -270,48 +274,61 @@ export class ColocationModal extends xb.Script {
     this.statusText.text = t.creatingRoom;
     this.statusText.style.color = EDU_PALETTE.headerAccent;
     this.hostBtn.setDisabledState(true);
+    this.joinBtn.setDisabledState(true);
+  }
+
+  private setPendingJoin(code: string): void {
+    this.statusText.text = `${code}…`;
+    this.statusText.style.color = EDU_PALETTE.headerAccent;
+    this.hostBtn.setDisabledState(true);
+    this.joinBtn.setDisabledState(true);
   }
 
   toggle(): void {
     const opening = !this.card.visible;
     this.transition.toggle();
     if (opening) {
-      void this.callbacks.onRefreshRooms();
+      this.callbacks.onRefreshRooms();
     }
   }
 
   show(): void {
     this.transition.show();
-    void this.callbacks.onRefreshRooms();
+    this.callbacks.onRefreshRooms();
   }
 
   hide(): void {
     this.transition.hide();
   }
 
+  setCodeInput(code: string): void {
+    this.codeInput.value = code;
+  }
+
   setLanUrls(urls: string[]): void {
     this.latestUrls = urls;
+    this.refreshShareUrl();
+  }
+
+  private refreshShareUrl(): void {
     const t = getBundle(this.lang).colocation;
-    const bestUrl = urls[0] || (typeof window !== 'undefined' ? window.location.origin : '…');
-    this.lanUrlText.text = `${t.questUrlPrefix} ${bestUrl}`;
+    const base =
+      this.latestUrls[0] ||
+      (typeof window !== 'undefined' ? window.location.origin : '…');
+    const url = this.latestConn.roomCode
+      ? `${base}/?room=${this.latestConn.roomCode}`
+      : base;
+    this.lanUrlText.text = `${t.questUrlPrefix} ${url}`;
   }
 
   setConnectionState(connected: boolean, roomCode: string | null, isHost: boolean, peerCount: number): void {
     this.latestConn = {connected, roomCode, isHost, peerCount};
     const t = getBundle(this.lang).colocation;
     this.hostBtn.setDisabledState(false);
+    this.joinBtn.setDisabledState(false);
 
-    if (!connected && !roomCode) {
-      this.statusText.text = t.connecting;
-      this.statusText.style.color = EDU_PALETTE.secondaryText;
-      setElementVisible(this.roomBannerPanel, false);
-      setElementVisible(this.hostBtn, true);
-      setElementVisible(this.leaveBtn, false);
-      setElementVisible(this.alignAllBtn, false);
-      return;
-    }
     if (!roomCode) {
-      this.statusText.text = t.connectedSolo;
+      this.statusText.text = connected ? t.connectedSolo : t.connecting;
       this.statusText.style.color = EDU_PALETTE.titleText;
       setElementVisible(this.roomBannerPanel, false);
       setElementVisible(this.hostBtn, true);
@@ -328,6 +345,7 @@ export class ColocationModal extends xb.Script {
       setElementVisible(this.leaveBtn, true);
       setElementVisible(this.alignAllBtn, true);
     }
+    this.refreshShareUrl();
   }
 
   setRooms(rooms: RoomSummary[], currentRoomCode: string | null): void {
@@ -351,6 +369,7 @@ export class ColocationModal extends xb.Script {
 
   setError(message: string): void {
     this.hostBtn.setDisabledState(false);
+    this.joinBtn.setDisabledState(false);
     this.statusText.text = message;
     this.statusText.style.color = EDU_PALETTE.errorText;
   }

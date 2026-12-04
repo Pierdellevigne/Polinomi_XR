@@ -1,9 +1,8 @@
+import Peer, {type DataConnection} from 'peerjs';
 import type {
-  ClientMessage,
   ExerciseSyncState,
   PeerPose,
   RoomSummary,
-  ServerMessage,
   SharedRoomState,
   SpecialProductSyncState,
   TheorySyncState,
@@ -21,36 +20,75 @@ export interface ColocationCallbacks {
   onError: (message: string) => void;
 }
 
-interface HttpRoomPayload {
-  peerId?: string;
-  lanUrls?: string[];
-  room: SharedRoomState;
-  peers: PeerPose[];
-  isHost: boolean;
-  rooms?: RoomSummary[];
+const ROOM_HOST_PREFIX = 'polyspace-xr-room-';
+const PEER_COLORS = [
+  '#38bdf8',
+  '#34d399',
+  '#f59e0b',
+  '#a78bfa',
+  '#fb7185',
+  '#2dd4bf',
+];
+
+type PeerWireMessage =
+  | {type: 'INIT'; state: SharedRoomState; peers: PeerPose[]}
+  | {type: 'STATE_PATCH'; patch: Partial<SharedRoomState>}
+  | {type: 'ACTION'; action: string; payload?: unknown}
+  | {type: 'HEAD_POSE'; userId: string; pose: PeerPose}
+  | {type: 'PEERS_SYNC'; peers: PeerPose[]}
+  | {type: 'USER_LEFT'; userId: string};
+
+function generateRoomCode(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  for (let i = 0; i < 4; i++) {
+    code += alphabet[Math.floor(Math.random() * alphabet.length)];
+  }
+  return code;
+}
+
+function createDefaultRoomState(roomCode: string, hostPeerId: string): SharedRoomState {
+  return {
+    roomCode,
+    hostPeerId,
+    activeWindow: 'theory',
+    theory: {
+      topicIndex: 0,
+      mode: '3d',
+      coeffs: {x3: 0, x2: 1, x1: 2, c0: 1},
+    },
+    special: {
+      formulaId: 'sumSq',
+      aVal: 3,
+      bVal: 1,
+      explode: 0.15,
+      snappedSlotIds: [],
+    },
+    exercise: {
+      exerciseIndex: 0,
+      operatorMode: 'add',
+      workspaceBlocks: [],
+      solved: false,
+    },
+    alignmentVersion: 0,
+    updatedAt: Date.now(),
+  };
 }
 
 export class ColocationClient {
-  private ws: WebSocket | null = null;
-  private reconnectTimer: number | null = null;
-  private pollTimer: number | null = null;
+  private peer: Peer | null = null;
+  private hostConnection: DataConnection | null = null;
+  private readonly clientConnections = new Map<string, DataConnection>();
+  private readonly peersMap = new Map<string, PeerPose>();
+  private broadcastChannel: BroadcastChannel | null = null;
+  private joinTimeoutTimer: number | null = null;
   private disposed = false;
   private callbacks: ColocationCallbacks;
-  private wsConnected = false;
-  private httpReachable = false;
-  private wsFailures = 0;
-  private pollTick = 0;
-  private lastUpdatedAt = 0;
-  private lastAlignmentVersion = 0;
-  private onPageHide = () => {
-    if (this.roomCode && this.peerId && typeof navigator !== 'undefined' && navigator.sendBeacon) {
-      const blob = new Blob([JSON.stringify({peerId: this.peerId})], {
-        type: 'application/json',
-      });
-      navigator.sendBeacon('/api/rooms/leave', blob);
-    }
-  };
 
+  private sharedState: SharedRoomState = createDefaultRoomState('', '');
+  private myColor = PEER_COLORS[0];
+
+  public connected = true;
   public peerId = '';
   public lanUrls: string[] = [];
   public roomCode: string | null = null;
@@ -62,421 +100,483 @@ export class ColocationClient {
     this.callbacks = callbacks;
   }
 
-  get connected(): boolean {
-    return this.wsConnected || this.httpReachable;
-  }
-
   connect(): void {
     if (this.disposed) return;
 
-    if (typeof window !== 'undefined') {
-      window.addEventListener('pagehide', this.onPageHide);
-    }
+    // PeerJS works directly P2P without requiring a custom server
+    this.connected = true;
+    this.callbacks.onConnectionChange(true);
+    this.callbacks.onWelcome(this.peerId, [window.location.origin]);
 
-    void this.fetchNetworkInfo();
-    this.openWebSocket();
-    this.startHttpPolling();
-  }
-
-  private openWebSocket(): void {
-    if (this.disposed) return;
-    if (
-      this.ws &&
-      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
-    ) {
-      return;
-    }
-
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const qs = this.peerId ? `?peerId=${encodeURIComponent(this.peerId)}` : '';
-    const url = `${proto}//${window.location.host}/ws${qs}`;
-
-    try {
-      this.ws = new WebSocket(url);
-    } catch {
-      this.wsFailures += 1;
-      this.scheduleReconnect();
-      return;
-    }
-
-    let opened = false;
-
-    this.ws.addEventListener('open', () => {
-      opened = true;
-      this.wsFailures = 0;
-      this.wsConnected = true;
-      this.callbacks.onConnectionChange(this.connected);
-      if (this.peerId) {
-        this.sendWs({type: 'session:identify', peerId: this.peerId});
-      }
-      this.sendWs({type: 'room:list'});
-    });
-
-    this.ws.addEventListener('message', (event) => {
-      let msg: ServerMessage;
+    if (typeof BroadcastChannel !== 'undefined') {
       try {
-        msg = JSON.parse(String(event.data)) as ServerMessage;
+        this.broadcastChannel = new BroadcastChannel('polyspace-xr-rooms');
+        this.broadcastChannel.addEventListener('message', (ev) => {
+          const msg = ev.data as {type?: string; room?: RoomSummary; roomCode?: string};
+          if (msg?.type === 'announce' && msg.room) {
+            this.upsertDiscoveredRoom(msg.room);
+          } else if (msg?.type === 'remove' && msg.roomCode) {
+            this.availableRooms = this.availableRooms.filter(
+              (r) => r.roomCode !== msg.roomCode
+            );
+            this.callbacks.onRoomsUpdated(this.availableRooms);
+          } else if (msg?.type === 'ping' && this.isHost && this.roomCode) {
+            this.announceLocalRoom();
+          }
+        });
+        this.broadcastChannel.postMessage({type: 'ping'});
       } catch {
-        return;
+        this.broadcastChannel = null;
       }
-      this.handleMessage(msg);
-    });
+    }
 
-    this.ws.addEventListener('close', () => {
-      this.wsConnected = false;
-      if (!opened) this.wsFailures += 1;
-      this.callbacks.onConnectionChange(this.connected);
-      this.scheduleReconnect();
-    });
-
-    this.ws.addEventListener('error', () => {
-      this.ws?.close();
-    });
+    // Best-effort check for local LAN IP/rooms if Express dev server happens to be running
+    void this.fetchOptionalDiscovery();
   }
 
-  private scheduleReconnect(): void {
-    if (this.disposed || this.reconnectTimer !== null) return;
-    // Back off quietly when behind a proxy that blocks WebSocket upgrades
-    const delayMs = this.wsFailures >= 3 && this.httpReachable ? 15000 : 2500;
-    this.reconnectTimer = window.setTimeout(() => {
-      this.reconnectTimer = null;
-      this.openWebSocket();
-    }, delayMs);
-  }
-
-  private startHttpPolling(): void {
-    if (this.pollTimer !== null) return;
-    this.pollTimer = window.setInterval(() => {
-      if (this.disposed || this.wsConnected) return;
-      this.pollTick += 1;
-      if (this.roomCode) {
-        void this.pollActiveRoom();
-      } else if (this.pollTick % 3 === 0) {
-        void this.refreshRooms();
-      }
-    }, 900);
-  }
-
-  private async fetchNetworkInfo(): Promise<void> {
+  private async fetchOptionalDiscovery(): Promise<void> {
     try {
       const res = await fetch('/api/network-info');
       if (!res.ok) return;
-      const data = (await res.json()) as {
-        lanUrls?: string[];
-        rooms?: RoomSummary[];
-      };
-      this.httpReachable = true;
-      if (Array.isArray(data.lanUrls)) {
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) return;
+      const data = (await res.json()) as {lanUrls?: string[]; rooms?: RoomSummary[]};
+      if (Array.isArray(data.lanUrls) && data.lanUrls.length > 0) {
         this.lanUrls = data.lanUrls;
+        this.callbacks.onWelcome(this.peerId, this.lanUrls);
       }
       if (Array.isArray(data.rooms)) {
-        this.availableRooms = data.rooms;
-      }
-      this.callbacks.onConnectionChange(this.connected);
-      this.callbacks.onWelcome(this.peerId, this.lanUrls);
-      this.callbacks.onRoomsUpdated(this.availableRooms);
-    } catch {
-      // Server unreachable right now; WS or subsequent poll will retry
-    }
-  }
-
-  private async pollActiveRoom(): Promise<void> {
-    if (!this.roomCode) return;
-    try {
-      const qs = this.peerId ? `?peerId=${encodeURIComponent(this.peerId)}` : '';
-      const res = await fetch(`/api/rooms/${encodeURIComponent(this.roomCode)}${qs}`);
-      if (res.status === 404) {
-        const body = (await res.json().catch(() => ({}))) as {
-          error?: string;
-          rooms?: RoomSummary[];
-        };
-        this.roomCode = null;
-        this.isHost = false;
-        if (Array.isArray(body.rooms)) {
-          this.availableRooms = body.rooms;
-          this.callbacks.onRoomsUpdated(body.rooms);
-        }
-        this.callbacks.onConnectionChange(this.connected);
-        if (body.error) this.callbacks.onError(body.error);
-        return;
-      }
-      if (!res.ok) return;
-      const data = (await res.json()) as HttpRoomPayload;
-      this.httpReachable = true;
-      this.isHost = data.isHost;
-      if (Array.isArray(data.rooms)) {
-        this.availableRooms = data.rooms;
-        this.callbacks.onRoomsUpdated(data.rooms);
-      }
-      if (data.room.alignmentVersion > this.lastAlignmentVersion) {
-        this.lastAlignmentVersion = data.room.alignmentVersion;
-        this.callbacks.onAlignTrigger(data.room.alignmentVersion, '');
-      }
-      if (data.room.updatedAt !== this.lastUpdatedAt) {
-        this.lastUpdatedAt = data.room.updatedAt;
-        this.callbacks.onStateSync(data.room);
-      }
-      this.callbacks.onPeersSync(data.peers);
-    } catch {
-      // Transient poll failure; keep retrying
-    }
-  }
-
-  private handleMessage(msg: ServerMessage): void {
-    switch (msg.type) {
-      case 'session:welcome':
-        if (!this.peerId) {
-          this.peerId = msg.peerId;
-        }
-        this.lanUrls = msg.lanUrls;
-        this.callbacks.onWelcome(this.peerId, msg.lanUrls);
-        break;
-      case 'room:list':
-        this.availableRooms = msg.rooms;
-        this.callbacks.onRoomsUpdated(msg.rooms);
-        break;
-      case 'room:joined':
-        this.applyJoinedPayload({
-          room: msg.room,
-          peers: msg.peers,
-          isHost: msg.isHost,
-        });
-        break;
-      case 'state:sync':
-        this.isHost = msg.room.hostPeerId === this.peerId;
-        this.lastUpdatedAt = msg.room.updatedAt;
-        this.lastAlignmentVersion = msg.room.alignmentVersion;
-        this.callbacks.onStateSync(msg.room);
-        break;
-      case 'peers:sync':
-        this.callbacks.onPeersSync(msg.peers);
-        break;
-      case 'align:trigger':
-        this.lastAlignmentVersion = msg.alignmentVersion;
-        this.callbacks.onAlignTrigger(msg.alignmentVersion, msg.fromPeerId);
-        break;
-      case 'room:error':
-        this.callbacks.onError(msg.message);
-        break;
-    }
-  }
-
-  private applyJoinedPayload(data: HttpRoomPayload): void {
-    if (data.peerId) {
-      this.peerId = data.peerId;
-    }
-    if (Array.isArray(data.lanUrls)) {
-      this.lanUrls = data.lanUrls;
-      this.callbacks.onWelcome(this.peerId, this.lanUrls);
-    }
-    if (Array.isArray(data.rooms)) {
-      this.availableRooms = data.rooms;
-      this.callbacks.onRoomsUpdated(data.rooms);
-    }
-    this.httpReachable = true;
-    this.roomCode = data.room.roomCode;
-    this.isHost = data.isHost;
-    this.lastUpdatedAt = data.room.updatedAt;
-    this.lastAlignmentVersion = data.room.alignmentVersion;
-    this.callbacks.onConnectionChange(this.connected);
-    this.callbacks.onRoomJoined(data.room, data.peers, data.isHost);
-  }
-
-  private sendWs(msg: ClientMessage): boolean {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(msg));
-      return true;
-    }
-    return false;
-  }
-
-  async hostRoom(roomCode?: string): Promise<void> {
-    try {
-      const res = await fetch('/api/rooms/host', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          peerId: this.peerId || undefined,
-          roomCode,
-        }),
-      });
-      const data = (await res.json()) as HttpRoomPayload & {error?: string};
-      if (!res.ok) {
-        this.callbacks.onError(data.error ?? 'Could not create Wi-Fi room.');
-        return;
-      }
-      this.applyJoinedPayload(data);
-    } catch {
-      if (!this.sendWs({type: 'room:host', roomCode})) {
-        this.callbacks.onError('Could not reach the local Wi-Fi server.');
-      }
-    }
-  }
-
-  async joinRoom(roomCode: string): Promise<void> {
-    const cleaned = roomCode.trim().toUpperCase();
-    if (!cleaned) {
-      this.callbacks.onError('Enter a room code to join.');
-      return;
-    }
-    try {
-      const res = await fetch('/api/rooms/join', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          peerId: this.peerId || undefined,
-          roomCode: cleaned,
-        }),
-      });
-      const data = (await res.json()) as HttpRoomPayload & {
-        error?: string;
-        rooms?: RoomSummary[];
-      };
-      if (!res.ok) {
-        if (Array.isArray(data.rooms)) {
-          this.availableRooms = data.rooms;
-          this.callbacks.onRoomsUpdated(data.rooms);
-        }
-        this.callbacks.onError(data.error ?? `Room "${cleaned}" not found.`);
-        return;
-      }
-      this.applyJoinedPayload(data);
-    } catch {
-      if (!this.sendWs({type: 'room:join', roomCode: cleaned})) {
-        this.callbacks.onError('Could not reach the local Wi-Fi server.');
-      }
-    }
-  }
-
-  async leaveRoom(): Promise<void> {
-    const prevPeerId = this.peerId;
-    this.roomCode = null;
-    this.isHost = false;
-    this.lastUpdatedAt = 0;
-    this.lastAlignmentVersion = 0;
-
-    if (this.sendWs({type: 'room:leave'})) {
-      return;
-    }
-    try {
-      const res = await fetch('/api/rooms/leave', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({peerId: prevPeerId}),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as {rooms?: RoomSummary[]};
-        if (Array.isArray(data.rooms)) {
-          this.availableRooms = data.rooms;
-          this.callbacks.onRoomsUpdated(data.rooms);
+        for (const r of data.rooms) {
+          this.upsertDiscoveredRoom(r);
         }
       }
     } catch {
-      // Ignore leave error when offline
+      // Static hosting without backend is completely supported via PeerJS
     }
   }
 
-  async refreshRooms(): Promise<void> {
-    this.sendWs({type: 'room:list'});
+  private upsertDiscoveredRoom(room: RoomSummary): void {
+    const idx = this.availableRooms.findIndex((r) => r.roomCode === room.roomCode);
+    if (idx >= 0) {
+      this.availableRooms[idx] = room;
+    } else {
+      this.availableRooms = [...this.availableRooms, room];
+    }
+    this.callbacks.onRoomsUpdated(this.availableRooms);
+  }
+
+  private announceLocalRoom(): void {
+    if (!this.isHost || !this.roomCode) return;
+    const summary: RoomSummary = {
+      roomCode: this.roomCode,
+      peerCount: this.peersMap.size || 1,
+      activeWindow: this.sharedState.activeWindow,
+    };
     try {
-      const res = await fetch('/api/rooms');
-      if (!res.ok) return;
-      const data = (await res.json()) as {rooms?: RoomSummary[]};
-      this.httpReachable = true;
-      if (Array.isArray(data.rooms)) {
-        this.availableRooms = data.rooms;
-        this.callbacks.onConnectionChange(this.connected);
-        this.callbacks.onRoomsUpdated(data.rooms);
-      }
+      this.broadcastChannel?.postMessage({type: 'announce', room: summary});
     } catch {
-      // Ignore transient poll errors
+      // Ignore BroadcastChannel errors
     }
-  }
-
-  private postStateFallback(
-    patchType: 'window' | 'theory' | 'special' | 'exercise',
-    payload: unknown
-  ): void {
-    if (!this.roomCode) return;
-    void fetch(`/api/rooms/${encodeURIComponent(this.roomCode)}/state`, {
+    // Best-effort optional LAN registry
+    void fetch('/api/rooms/host', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
-        peerId: this.peerId,
-        patchType,
-        payload,
+        peerId: this.peerId || undefined,
+        roomCode: this.roomCode,
       }),
     }).catch(() => {});
   }
 
+  hostRoom(requestedCode?: string, retryCount = 0): void {
+    this.cleanupPeer();
+    this.isHost = true;
+
+    const cleanReq = requestedCode?.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const code =
+      cleanReq && cleanReq.length >= 2 && retryCount === 0
+        ? cleanReq.slice(0, 6)
+        : generateRoomCode();
+    const hostPeerId = `${ROOM_HOST_PREFIX}${code}`;
+
+    let opened = false;
+    const peer = new Peer(hostPeerId, {debug: 1});
+    this.peer = peer;
+
+    peer.on('open', (id) => {
+      if (this.peer !== peer) return;
+      opened = true;
+      this.peerId = id;
+      this.roomCode = code;
+      this.isHost = true;
+      this.myColor = PEER_COLORS[0];
+
+      this.sharedState = createDefaultRoomState(code, id);
+      this.peersMap.clear();
+      this.peersMap.set(id, {
+        peerId: id,
+        label: 'Host',
+        color: this.myColor,
+        isHost: true,
+        headPos: [0, 1.5, 0],
+        headQuat: [0, 0, 0, 1],
+      });
+
+      const peerList = this.getPeerList();
+      this.callbacks.onConnectionChange(true);
+      this.callbacks.onRoomJoined(this.sharedState, peerList, true);
+      this.announceLocalRoom();
+    });
+
+    peer.on('connection', (conn) => {
+      if (this.peer !== peer) return;
+      this.clientConnections.set(conn.peer, conn);
+      const colorIdx = this.clientConnections.size % PEER_COLORS.length;
+      const guestColor = PEER_COLORS[colorIdx];
+
+      this.peersMap.set(conn.peer, {
+        peerId: conn.peer,
+        label: `Student ${this.clientConnections.size}`,
+        color: guestColor,
+        isHost: false,
+        headPos: [0, 1.5, 0],
+        headQuat: [0, 0, 0, 1],
+      });
+
+      conn.on('open', () => {
+        const peerList = this.getPeerList();
+        conn.send({
+          type: 'INIT',
+          state: this.sharedState,
+          peers: peerList,
+        } satisfies PeerWireMessage);
+        this.broadcastFromHost({type: 'PEERS_SYNC', peers: peerList}, conn.peer);
+        this.callbacks.onPeersSync(peerList);
+        this.announceLocalRoom();
+      });
+
+      conn.on('data', (raw) => {
+        this.handleIncomingMessage(raw, conn.peer);
+      });
+
+      conn.on('close', () => {
+        this.clientConnections.delete(conn.peer);
+        this.peersMap.delete(conn.peer);
+        const peerList = this.getPeerList();
+        this.broadcastFromHost({type: 'USER_LEFT', userId: conn.peer}, conn.peer);
+        this.broadcastFromHost({type: 'PEERS_SYNC', peers: peerList}, conn.peer);
+        this.callbacks.onPeersSync(peerList);
+        this.announceLocalRoom();
+      });
+    });
+
+    peer.on('error', (err) => {
+      if (this.peer !== peer) return;
+      if (!opened && err.type === 'unavailable-id' && retryCount < 4) {
+        this.hostRoom(undefined, retryCount + 1);
+        return;
+      }
+      if (!opened) {
+        this.isHost = false;
+        this.roomCode = null;
+      }
+      this.callbacks.onError(`Host error: ${err.type}`);
+    });
+  }
+
+  joinRoom(roomCode: string): void {
+    const code = roomCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!code) {
+      this.callbacks.onError('Enter a room code (e.g. A4B2).');
+      return;
+    }
+
+    this.cleanupPeer();
+    this.isHost = false;
+    const targetHostId = `${ROOM_HOST_PREFIX}${code}`;
+
+    const peer = new Peer({debug: 1});
+    this.peer = peer;
+    let joined = false;
+
+    this.joinTimeoutTimer = window.setTimeout(() => {
+      if (!joined && this.peer === peer) {
+        this.cleanupPeer();
+        this.callbacks.onError(`Room "${code}" did not respond. Check the code and try again.`);
+      }
+    }, 12000);
+
+    peer.on('open', (myId) => {
+      if (this.peer !== peer) return;
+      this.peerId = myId;
+      this.myColor = PEER_COLORS[1 + (Math.floor(Math.random() * (PEER_COLORS.length - 1)))];
+
+      const conn = peer.connect(targetHostId, {reliable: true});
+      this.hostConnection = conn;
+
+      conn.on('open', () => {
+        if (this.hostConnection !== conn) return;
+        this.roomCode = code;
+        this.isHost = false;
+      });
+
+      conn.on('data', (raw) => {
+        if (!joined) {
+          joined = true;
+          this.clearJoinTimeout();
+        }
+        this.handleIncomingMessage(raw, targetHostId);
+      });
+
+      conn.on('close', () => {
+        if (this.hostConnection === conn) {
+          this.clearJoinTimeout();
+          const wasInRoom = Boolean(this.roomCode);
+          this.roomCode = null;
+          this.isHost = false;
+          this.peersMap.clear();
+          this.callbacks.onConnectionChange(true);
+          if (wasInRoom) {
+            this.callbacks.onError('Disconnected from host.');
+          }
+        }
+      });
+
+      conn.on('error', (err) => {
+        this.clearJoinTimeout();
+        this.callbacks.onError(`Connection error: ${String(err)}`);
+      });
+    });
+
+    peer.on('error', (err) => {
+      if (this.peer !== peer) return;
+      this.clearJoinTimeout();
+      this.roomCode = null;
+      this.isHost = false;
+      const msg =
+        err.type === 'peer-unavailable'
+          ? `Room "${code}" not found.`
+          : `Connection error: ${err.type}`;
+      this.callbacks.onError(msg);
+    });
+  }
+
+  leaveRoom(): void {
+    const prevCode = this.roomCode;
+    const wasHost = this.isHost;
+    const prevPeerId = this.peerId;
+    this.cleanupPeer();
+    this.roomCode = null;
+    this.isHost = false;
+    this.callbacks.onConnectionChange(true);
+
+    if (wasHost && prevCode) {
+      try {
+        this.broadcastChannel?.postMessage({type: 'remove', roomCode: prevCode});
+      } catch {
+        // Ignore
+      }
+      this.availableRooms = this.availableRooms.filter((r) => r.roomCode !== prevCode);
+      this.callbacks.onRoomsUpdated(this.availableRooms);
+      void fetch('/api/rooms/leave', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({peerId: prevPeerId}),
+      }).catch(() => {});
+    }
+  }
+
+  refreshRooms(): void {
+    try {
+      this.broadcastChannel?.postMessage({type: 'ping'});
+    } catch {
+      // Ignore
+    }
+    void this.fetchOptionalDiscovery();
+    this.callbacks.onRoomsUpdated(this.availableRooms);
+  }
+
+  private handleIncomingMessage(raw: unknown, senderId: string): void {
+    const msg = raw as PeerWireMessage;
+    if (!msg || typeof msg.type !== 'string') return;
+
+    if (msg.type === 'INIT' && msg.state) {
+      this.sharedState = msg.state;
+      this.roomCode = msg.state.roomCode;
+      this.peersMap.clear();
+      if (Array.isArray(msg.peers)) {
+        for (const p of msg.peers) {
+          this.peersMap.set(p.peerId, p);
+        }
+      }
+      this.callbacks.onConnectionChange(true);
+      this.callbacks.onRoomJoined(this.sharedState, this.getPeerList(), this.isHost);
+      return;
+    }
+
+    if (msg.type === 'STATE_PATCH' && msg.patch) {
+      this.sharedState = {
+        ...this.sharedState,
+        ...msg.patch,
+        updatedAt: Date.now(),
+      };
+      this.callbacks.onStateSync(this.sharedState);
+      if (this.isHost) {
+        this.broadcastFromHost(msg, senderId);
+      }
+      return;
+    }
+
+    if (msg.type === 'ACTION' && msg.action === 'ALIGN') {
+      const payload = (msg.payload ?? {}) as {alignmentVersion?: number; fromPeerId?: string};
+      const nextVersion = payload.alignmentVersion ?? this.sharedState.alignmentVersion + 1;
+      this.sharedState.alignmentVersion = nextVersion;
+      this.callbacks.onAlignTrigger(nextVersion, payload.fromPeerId ?? senderId);
+      if (this.isHost) {
+        this.broadcastFromHost(msg, senderId);
+      }
+      return;
+    }
+
+    if (msg.type === 'HEAD_POSE' && msg.pose) {
+      const userId = msg.userId || senderId;
+      const existing = this.peersMap.get(userId);
+      const merged: PeerPose = {
+        ...msg.pose,
+        peerId: userId,
+        color: existing?.color ?? msg.pose.color ?? PEER_COLORS[0],
+        isHost: existing?.isHost ?? (userId === this.sharedState.hostPeerId),
+      };
+      this.peersMap.set(userId, merged);
+      this.callbacks.onPeersSync(this.getPeerList());
+      if (this.isHost) {
+        this.broadcastFromHost({...msg, userId, pose: merged}, senderId);
+      }
+      return;
+    }
+
+    if (msg.type === 'PEERS_SYNC' && Array.isArray(msg.peers)) {
+      this.peersMap.clear();
+      for (const p of msg.peers) {
+        this.peersMap.set(p.peerId, p);
+      }
+      this.callbacks.onPeersSync(this.getPeerList());
+      return;
+    }
+
+    if (msg.type === 'USER_LEFT' && typeof msg.userId === 'string') {
+      this.peersMap.delete(msg.userId);
+      this.callbacks.onPeersSync(this.getPeerList());
+    }
+  }
+
+  private broadcastFromHost(payload: PeerWireMessage, excludePeerId?: string): void {
+    for (const [peerId, conn] of this.clientConnections) {
+      if (peerId !== excludePeerId && conn.open) {
+        conn.send(payload);
+      }
+    }
+  }
+
+  private sendMessage(payload: PeerWireMessage): void {
+    if (this.isHost) {
+      this.broadcastFromHost(payload);
+    } else if (this.hostConnection && this.hostConnection.open) {
+      this.hostConnection.send(payload);
+    }
+  }
+
+  private getPeerList(): PeerPose[] {
+    return [...this.peersMap.values()];
+  }
+
   sendWindow(activeWindow: WindowId): void {
     if (!this.roomCode) return;
-    if (!this.sendWs({type: 'state:window', activeWindow})) {
-      this.postStateFallback('window', activeWindow);
-    }
+    this.sendStatePatch({activeWindow});
+    if (this.isHost) this.announceLocalRoom();
   }
 
   sendTheory(theory: TheorySyncState): void {
     if (!this.roomCode) return;
-    if (!this.sendWs({type: 'state:theory', theory})) {
-      this.postStateFallback('theory', theory);
-    }
+    this.sendStatePatch({theory});
   }
 
   sendSpecial(special: SpecialProductSyncState): void {
     if (!this.roomCode) return;
-    if (!this.sendWs({type: 'state:special', special})) {
-      this.postStateFallback('special', special);
-    }
+    this.sendStatePatch({special});
   }
 
   sendExercise(exercise: ExerciseSyncState): void {
     if (!this.roomCode) return;
-    if (!this.sendWs({type: 'state:exercise', exercise})) {
-      this.postStateFallback('exercise', exercise);
-    }
+    this.sendStatePatch({exercise});
+  }
+
+  private sendStatePatch(patch: Partial<SharedRoomState>): void {
+    this.sharedState = {
+      ...this.sharedState,
+      ...patch,
+      updatedAt: Date.now(),
+    };
+    this.sendMessage({type: 'STATE_PATCH', patch});
   }
 
   broadcastAlignment(): void {
     if (!this.roomCode) return;
-    if (!this.sendWs({type: 'align:broadcast'})) {
-      void fetch(`/api/rooms/${encodeURIComponent(this.roomCode)}/align`, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({peerId: this.peerId}),
-      }).catch(() => {});
-    }
+    this.sharedState.alignmentVersion += 1;
+    this.sendMessage({
+      type: 'ACTION',
+      action: 'ALIGN',
+      payload: {
+        alignmentVersion: this.sharedState.alignmentVersion,
+        fromPeerId: this.peerId,
+      },
+    });
   }
 
   sendPose(pose: Omit<PeerPose, 'peerId' | 'color' | 'isHost'>): void {
-    if (!this.roomCode) return;
+    if (!this.roomCode || !this.peerId) return;
     const now = performance.now();
-    const minInterval = this.wsConnected ? 55 : 450;
-    if (now - this.lastPoseSentAt < minInterval) return;
+    if (now - this.lastPoseSentAt < 65) return; // ~15 Hz
     this.lastPoseSentAt = now;
-    if (!this.sendWs({type: 'pose:update', pose})) {
-      void fetch(`/api/rooms/${encodeURIComponent(this.roomCode)}/pose`, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({peerId: this.peerId, pose}),
-      }).catch(() => {});
+
+    const fullPose: PeerPose = {
+      ...pose,
+      peerId: this.peerId,
+      color: this.myColor,
+      isHost: this.isHost,
+    };
+    this.peersMap.set(this.peerId, fullPose);
+    this.sendMessage({
+      type: 'HEAD_POSE',
+      userId: this.peerId,
+      pose: fullPose,
+    });
+  }
+
+  private clearJoinTimeout(): void {
+    if (this.joinTimeoutTimer !== null) {
+      clearTimeout(this.joinTimeoutTimer);
+      this.joinTimeoutTimer = null;
     }
+  }
+
+  private cleanupPeer(): void {
+    this.clearJoinTimeout();
+    this.hostConnection?.close();
+    this.hostConnection = null;
+    for (const conn of this.clientConnections.values()) {
+      conn.close();
+    }
+    this.clientConnections.clear();
+    this.peersMap.clear();
+    this.peer?.destroy();
+    this.peer = null;
   }
 
   dispose(): void {
     this.disposed = true;
-    if (typeof window !== 'undefined') {
-      window.removeEventListener('pagehide', this.onPageHide);
-    }
-    if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    if (this.pollTimer !== null) {
-      clearInterval(this.pollTimer);
-      this.pollTimer = null;
-    }
-    this.ws?.close();
-    this.ws = null;
+    this.leaveRoom();
+    this.broadcastChannel?.close();
+    this.broadcastChannel = null;
   }
 }
