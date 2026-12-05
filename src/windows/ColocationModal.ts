@@ -32,6 +32,11 @@ export class ColocationModal extends xb.Script {
   private lanUrlText!: xb.UIText;
   private roomsText!: xb.UIText;
   private codeInput!: xb.UITextInput;
+  private keypadToggleBtn!: EduButton;
+  private keypadPanel!: xb.UIPanel;
+  private keypadVisible = false;
+  private releaseNativeKeyboard: (() => void) | null = null;
+
   private hostBtn!: EduButton;
   private joinBtn!: EduButton;
   private leaveBtn!: EduButton;
@@ -49,6 +54,62 @@ export class ColocationModal extends xb.Script {
     peerCount: 1,
   };
   private latestRooms: RoomSummary[] = [];
+
+  private onDocumentKeyDown = (event: KeyboardEvent): void => {
+    if (!this.card.visible || (!this.keypadVisible && !this.codeInput.focused)) return;
+    if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
+
+    const activeEl = document.activeElement;
+    const isNativeInputFocused =
+      activeEl instanceof HTMLElement &&
+      (activeEl.matches('input, textarea, select') || activeEl.isContentEditable);
+
+    // If the native hidden <input> has focus, let it handle standard typing
+    // (avoid double characters), except ensure Escape closes the keypad.
+    if (isNativeInputFocused) {
+      if (event.key === 'Escape') {
+        this.setKeypadVisible(false);
+      }
+      return;
+    }
+
+    if (/^[a-zA-Z0-9]$/.test(event.key)) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.appendKeypadChar(event.key.toUpperCase());
+    } else if (event.key === 'Backspace') {
+      event.preventDefault();
+      event.stopPropagation();
+      this.backspaceCode();
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      event.stopPropagation();
+      this.submitCodeFromInput();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      this.setKeypadVisible(false);
+    }
+  };
+
+  private onDocumentImeSync = (event: Event): void => {
+    if (!this.card.visible) return;
+    const activeEl = document.activeElement;
+    if (!(activeEl instanceof HTMLInputElement)) return;
+    if (activeEl.getAttribute('aria-label') !== 'Room code') return;
+
+    // Android / Meta Quest IME sometimes updates composition data or .value via
+    // beforeinput/compositionupdate without firing a clean input event.
+    const inputData = (event as {data?: unknown}).data;
+    const rawData = typeof inputData === 'string' ? inputData : '';
+    queueMicrotask(() => {
+      const candidate = activeEl.value || rawData;
+      const cleaned = this.sanitizeCode(candidate);
+      if (cleaned !== this.codeInput.value && candidate.length > 0) {
+        this.codeInput.value = cleaned;
+      }
+    });
+  };
 
   constructor(callbacks: ColocationDrawerCallbacks) {
     super();
@@ -105,18 +166,60 @@ export class ColocationModal extends xb.Script {
       ariaLabel: 'Room code',
       placeholder: t.roomPlaceholder,
       maxLength: 6,
+      onInput: (value) => {
+        const cleaned = this.sanitizeCode(value);
+        if (cleaned !== value) {
+          this.codeInput.value = cleaned;
+        }
+      },
+      onFocus: () => {
+        soundFX.playSnap();
+        if (this.shouldUseSpatialKeypadByDefault()) {
+          this.setKeypadVisible(true);
+        }
+      },
+      onSubmit: () => {
+        this.submitCodeFromInput();
+      },
       style: {
-        width: '100%',
-        height: 44,
+        flexGrow: 1,
+        flexBasis: 0,
+        minWidth: 0,
+        minHeight: 52,
+        height: 52,
+        fontSize: 20,
         backgroundColor: EDU_PALETTE.subPanelBg,
         color: '#ffffff',
         borderColor: '#64748b',
         borderWidth: 1.5,
         borderRadius: 12,
-        paddingLeft: 12,
-        paddingRight: 12,
+        paddingLeft: 14,
+        paddingRight: 14,
       },
     });
+
+    this.keypadToggleBtn = new EduButton({
+      text: '',
+      icon: 'keyboard',
+      ariaLabel: 'Toggle keypad',
+      variant: 'default',
+      iconSize: 24,
+      style: {
+        width: 52,
+        height: 52,
+        flexShrink: 0,
+        paddingLeft: 0,
+        paddingRight: 0,
+      },
+      onClick: () => {
+        soundFX.playSnap();
+        this.setKeypadVisible(!this.keypadVisible);
+      },
+    });
+    this.keypadToggleBtn.xb = {preserveTextFocus: true};
+
+    this.keypadPanel = this.buildSpatialKeypad();
+    setElementVisible(this.keypadPanel, false);
 
     this.hostBtn = new EduButton({
       text: t.hostSpace,
@@ -125,8 +228,9 @@ export class ColocationModal extends xb.Script {
       style: {flexGrow: 1},
       onClick: () => {
         soundFX.playSnap();
+        this.setKeypadVisible(false);
         this.setPendingHost();
-        const customCode = this.codeInput.value.trim().toUpperCase();
+        const customCode = this.sanitizeCode(this.codeInput.value);
         callbacks.onHostRoom(customCode || undefined);
       },
     });
@@ -135,21 +239,7 @@ export class ColocationModal extends xb.Script {
       icon: 'login',
       variant: 'default',
       style: {flexGrow: 1},
-      onClick: () => {
-        const code = this.codeInput.value.trim().toUpperCase();
-        if (code) {
-          soundFX.playSnap();
-          this.setPendingJoin(code);
-          callbacks.onJoinRoom(code);
-        } else if (this.firstDiscoveredRoomCode) {
-          soundFX.playSnap();
-          this.setPendingJoin(this.firstDiscoveredRoomCode);
-          callbacks.onJoinRoom(this.firstDiscoveredRoomCode);
-        } else {
-          soundFX.playTip();
-          this.setError(getBundle(this.lang).colocation.emptyCodeHint);
-        }
-      },
+      onClick: () => this.submitCodeFromInput(),
     });
     this.quickJoinBtn = new EduButton({
       text: t.joinCode,
@@ -159,6 +249,7 @@ export class ColocationModal extends xb.Script {
       onClick: () => {
         if (this.firstDiscoveredRoomCode) {
           soundFX.playSnap();
+          this.setKeypadVisible(false);
           this.setPendingJoin(this.firstDiscoveredRoomCode);
           callbacks.onJoinRoom(this.firstDiscoveredRoomCode);
         }
@@ -221,12 +312,12 @@ export class ColocationModal extends xb.Script {
     });
 
     this.card = new xb.UICard({
-      size: {width: 0.62, height: 'auto'},
+      size: {width: 0.64, height: 'auto'},
       manipulation: true,
       edge: true,
       style: {
         flexDirection: 'column',
-        gap: 11,
+        gap: 10,
         padding: 18,
         backgroundColor: EDU_PALETTE.cardBg,
         borderColor: EDU_PALETTE.modalBorder,
@@ -251,7 +342,16 @@ export class ColocationModal extends xb.Script {
         }),
         this.roomsText,
         this.quickJoinBtn,
-        this.codeInput,
+        new xb.UIPanel({
+          style: {
+            width: '100%',
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 8,
+          },
+          children: [this.codeInput, this.keypadToggleBtn],
+        }),
+        this.keypadPanel,
         new xb.UIPanel({
           style: {width: '100%', flexDirection: 'row', gap: 8},
           children: [this.joinBtn, this.refreshBtn],
@@ -267,6 +367,216 @@ export class ColocationModal extends xb.Script {
     this.transition = new xb.VisibilityTransition({duration: 0.22});
     this.card.add(this.transition);
     this.add(this.card);
+  }
+
+  override init(): void {
+    document.addEventListener('keydown', this.onDocumentKeyDown, true);
+    document.addEventListener('beforeinput', this.onDocumentImeSync, true);
+    document.addEventListener('compositionupdate', this.onDocumentImeSync, true);
+    this.syncKeyboardSuppression();
+  }
+
+  override update(): void {
+    if (this.card.visible) {
+      this.syncKeyboardSuppression();
+    }
+  }
+
+  override dispose(): void {
+    document.removeEventListener('keydown', this.onDocumentKeyDown, true);
+    document.removeEventListener('beforeinput', this.onDocumentImeSync, true);
+    document.removeEventListener('compositionupdate', this.onDocumentImeSync, true);
+    this.releaseNativeKeyboard?.();
+    this.releaseNativeKeyboard = null;
+  }
+
+  private sanitizeCode(raw: string): string {
+    return raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+  }
+
+  private shouldUseSpatialKeypadByDefault(): boolean {
+    const isPresenting = Boolean(xb.core.renderer?.xr?.isPresenting);
+    const isQuestBrowser =
+      typeof navigator !== 'undefined' &&
+      /OculusBrowser|Quest|Android XR/i.test(navigator.userAgent);
+    return isPresenting || isQuestBrowser;
+  }
+
+  private syncKeyboardSuppression(): void {
+    const shouldSuppress = this.keypadVisible || this.shouldUseSpatialKeypadByDefault();
+    if (shouldSuppress && !this.releaseNativeKeyboard) {
+      this.releaseNativeKeyboard = this.codeInput.suppressNativeKeyboard();
+    } else if (!shouldSuppress && this.releaseNativeKeyboard) {
+      this.releaseNativeKeyboard();
+      this.releaseNativeKeyboard = null;
+    }
+  }
+
+  private buildSpatialKeypad(): xb.UIPanel {
+    const rows = [
+      ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'],
+      ['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P'],
+      ['A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L'],
+      ['Z', 'X', 'C', 'V', 'B', 'N', 'M'],
+    ];
+
+    const makeCharKey = (ch: string): EduButton => {
+      const btn = new EduButton({
+        text: ch,
+        ariaLabel: `Key ${ch}`,
+        variant: 'default',
+        fontSize: 15,
+        style: {
+          flexGrow: 1,
+          flexBasis: 0,
+          height: 38,
+          paddingLeft: 0,
+          paddingRight: 0,
+          borderRadius: 10,
+        },
+        onClick: () => this.appendKeypadChar(ch),
+      });
+      btn.xb = {preserveTextFocus: true};
+      return btn;
+    };
+
+    const backspaceBtn = new EduButton({
+      text: '',
+      icon: 'backspace',
+      ariaLabel: 'Backspace',
+      variant: 'amber',
+      iconSize: 18,
+      style: {
+        flexGrow: 1,
+        flexBasis: 0,
+        height: 38,
+        paddingLeft: 0,
+        paddingRight: 0,
+        borderRadius: 10,
+      },
+      onClick: () => this.backspaceCode(),
+    });
+    backspaceBtn.xb = {preserveTextFocus: true};
+
+    const clearBtn = new EduButton({
+      text: 'CLR',
+      ariaLabel: 'Clear room code',
+      variant: 'danger',
+      fontSize: 13,
+      style: {
+        flexGrow: 1.5,
+        flexBasis: 0,
+        height: 38,
+        paddingLeft: 0,
+        paddingRight: 0,
+        borderRadius: 10,
+      },
+      onClick: () => this.clearCode(),
+    });
+    clearBtn.xb = {preserveTextFocus: true};
+
+    const okBtn = new EduButton({
+      text: 'OK',
+      ariaLabel: 'Submit room code',
+      variant: 'success',
+      fontSize: 14,
+      style: {
+        flexGrow: 1.5,
+        flexBasis: 0,
+        height: 38,
+        paddingLeft: 0,
+        paddingRight: 0,
+        borderRadius: 10,
+      },
+      onClick: () => this.submitCodeFromInput(),
+    });
+    okBtn.xb = {preserveTextFocus: true};
+
+    const rowStyle: xb.UIStyle = {
+      width: '100%',
+      flexDirection: 'row',
+      gap: 5,
+    };
+
+    const panel = new xb.UIPanel({
+      style: {
+        width: '100%',
+        flexDirection: 'column',
+        gap: 5,
+        padding: 8,
+        borderRadius: 14,
+        backgroundColor: '#0f172a',
+        borderColor: EDU_PALETTE.subPanelBorder,
+        borderWidth: 1.5,
+      },
+      children: [
+        new xb.UIPanel({
+          style: rowStyle,
+          children: rows[0].map(makeCharKey),
+        }),
+        new xb.UIPanel({
+          style: rowStyle,
+          children: rows[1].map(makeCharKey),
+        }),
+        new xb.UIPanel({
+          style: rowStyle,
+          children: [...rows[2].map(makeCharKey), backspaceBtn],
+        }),
+        new xb.UIPanel({
+          style: rowStyle,
+          children: [...rows[3].map(makeCharKey), clearBtn, okBtn],
+        }),
+      ],
+    });
+    panel.xb = {preserveTextFocus: true};
+    return panel;
+  }
+
+  private setKeypadVisible(visible: boolean): void {
+    this.keypadVisible = visible;
+    setElementVisible(this.keypadPanel, visible);
+    this.keypadToggleBtn.setVariant(visible ? 'active' : 'default');
+    this.syncKeyboardSuppression();
+  }
+
+  private appendKeypadChar(ch: string): void {
+    soundFX.playSnap();
+    const current = this.sanitizeCode(this.codeInput.value);
+    if (current.length >= 6) return;
+    this.codeInput.value = current + ch;
+  }
+
+  private backspaceCode(): void {
+    soundFX.playSnap();
+    const current = this.codeInput.value;
+    if (current.length > 0) {
+      this.codeInput.value = current.slice(0, -1);
+    }
+  }
+
+  private clearCode(): void {
+    soundFX.playSnap();
+    this.codeInput.value = '';
+  }
+
+  private submitCodeFromInput(): void {
+    const code = this.sanitizeCode(this.codeInput.value);
+    if (code) {
+      soundFX.playSnap();
+      this.setKeypadVisible(false);
+      this.codeInput.blur();
+      this.setPendingJoin(code);
+      this.callbacks.onJoinRoom(code);
+    } else if (this.firstDiscoveredRoomCode) {
+      soundFX.playSnap();
+      this.setKeypadVisible(false);
+      this.codeInput.blur();
+      this.setPendingJoin(this.firstDiscoveredRoomCode);
+      this.callbacks.onJoinRoom(this.firstDiscoveredRoomCode);
+    } else {
+      soundFX.playTip();
+      this.setError(getBundle(this.lang).colocation.emptyCodeHint);
+    }
   }
 
   private setPendingHost(): void {
@@ -288,21 +598,28 @@ export class ColocationModal extends xb.Script {
     const opening = !this.card.visible;
     this.transition.toggle();
     if (opening) {
+      this.syncKeyboardSuppression();
       this.callbacks.onRefreshRooms();
+    } else {
+      this.setKeypadVisible(false);
+      this.codeInput.blur();
     }
   }
 
   show(): void {
+    this.syncKeyboardSuppression();
     this.transition.show();
     this.callbacks.onRefreshRooms();
   }
 
   hide(): void {
+    this.setKeypadVisible(false);
+    this.codeInput.blur();
     this.transition.hide();
   }
 
   setCodeInput(code: string): void {
-    this.codeInput.value = code;
+    this.codeInput.value = this.sanitizeCode(code);
   }
 
   setLanUrls(urls: string[]): void {
@@ -344,6 +661,7 @@ export class ColocationModal extends xb.Script {
       setElementVisible(this.hostBtn, false);
       setElementVisible(this.leaveBtn, true);
       setElementVisible(this.alignAllBtn, true);
+      this.setKeypadVisible(false);
     }
     this.refreshShareUrl();
   }

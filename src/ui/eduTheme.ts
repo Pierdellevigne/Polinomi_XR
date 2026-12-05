@@ -187,10 +187,13 @@ export class EduButton extends xb.UIButton {
         })
       : null;
 
+    const hasText = opts.text.length > 0;
     const textEl = new xb.UIText({
       text: opts.text,
+      visible: hasText,
       pointerEvents: 'none',
       style: {
+        display: hasText ? 'flex' : 'none',
         fontSize,
         fontWeight: 'bold',
         color: opts.disabled ? '#cbd5e1' : pal.text,
@@ -211,7 +214,7 @@ export class EduButton extends xb.UIButton {
         flexDirection: 'row',
         justifyContent: 'center',
         alignItems: 'center',
-        gap: 7,
+        gap: hasText && iconEl ? 7 : 0,
         paddingLeft: 12,
         paddingRight: 12,
         backgroundColor: pal.bg,
