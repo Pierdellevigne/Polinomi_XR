@@ -82,6 +82,7 @@ export interface TranslationBundle {
     workspacePrefix: string;
     readyHeadline: string;
     readyBody: string;
+    readyZeroPairBody: string;
     zeroCancelledHeadline: string;
     zeroCancelledDetail: (sym: string) => string;
     zeroCancelledSimple: string;
@@ -250,6 +251,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationBundle> = {
       workspacePrefix: 'Your Workspace:',
       readyHeadline: 'Ready to Build',
       readyBody: 'Drag or tap blocks from the front tray to add or subtract them on your workspace.',
+      readyZeroPairBody: 'Tap a block with an opposite partner, drag opposite blocks together, or press Cancel Pairs.',
       zeroCancelledHeadline: 'Zero Pair Cancelled!',
       zeroCancelledDetail: (sym) => `Nice! (+${sym}) + (-${sym}) = 0.`,
       zeroCancelledSimple: 'Opposite blocks cancelled out cleanly, leaving only like terms.',
@@ -294,7 +296,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationBundle> = {
         },
         {
           title: 'Exercise 3 · Cancel Zero Pairs',
-          prompt: 'Simplify the workspace by balancing and cancelling opposite positive and negative blocks.',
+          prompt: 'Simplify (2x² - x² - x + 1 - 1) on your workspace:\ncancel every opposite (+ / -) pair until none remain, then press Check.',
         },
         {
           title: 'Exercise 4 · Construct (x + 1)²',
@@ -480,6 +482,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationBundle> = {
       workspacePrefix: 'Il tuo spazio:',
       readyHeadline: 'Pronto per costruire',
       readyBody: 'Trascina o tocca i blocchi dal vassoio per aggiungerli o sottrarli sul banco.',
+      readyZeroPairBody: 'Tocca un blocco con il suo opposto, trascina i blocchi opposti insieme o premi Annulla Coppie.',
       zeroCancelledHeadline: 'Coppia Nulla Annullata!',
       zeroCancelledDetail: (sym) => `Ottimo! (+${sym}) + (-${sym}) = 0.`,
       zeroCancelledSimple: 'I blocchi opposti si sono annullati, lasciando solo i termini simili.',
@@ -524,7 +527,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationBundle> = {
         },
         {
           title: 'Esercizio 3 · Annulla Coppie Nulle',
-          prompt: 'Semplifica lo spazio di lavoro bilanciando ed eliminando le coppie opposte.',
+          prompt: 'Semplifica (2x² - x² - x + 1 - 1) sul banco:\nannulla tutte le coppie opposte (+ / -) finché non ne restano, poi premi Verifica.',
         },
         {
           title: 'Esercizio 4 · Costruisci (x + 1)²',
@@ -710,6 +713,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationBundle> = {
       workspacePrefix: 'Tu espacio:',
       readyHeadline: 'Listo para Construir',
       readyBody: 'Arrastra o toca bloques de la bandeja para sumarlos o restarlos en tu mesa.',
+      readyZeroPairBody: 'Toca un bloque con su opuesto, junta bloques opuestos o pulsa Anular Pares.',
       zeroCancelledHeadline: '¡Par Nulo Anulado!',
       zeroCancelledDetail: (sym) => `¡Bien! (+${sym}) + (-${sym}) = 0.`,
       zeroCancelledSimple: 'Los bloques opuestos se cancelaron dejando solo términos semejantes.',
@@ -754,7 +758,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationBundle> = {
         },
         {
           title: 'Ejercicio 3 · Anular Pares Nulos',
-          prompt: 'Simplifica el espacio equilibrando y anulando los bloques opuestos.',
+          prompt: 'Simplifica (2x² - x² - x + 1 - 1) en tu mesa:\nanula todos los pares opuestos (+ / -) hasta que no quede ninguno y pulsa Comprobar.',
         },
         {
           title: 'Ejercicio 4 · Construye (x + 1)²',
@@ -940,6 +944,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationBundle> = {
       workspacePrefix: 'Votre espace :',
       readyHeadline: 'Prêt à Construire',
       readyBody: 'Glissez ou touchez les blocs du plateau pour les ajouter ou soustraire.',
+      readyZeroPairBody: 'Touchez un bloc avec son opposé, rapprochez deux blocs opposés ou appuyez sur Annuler Paires.',
       zeroCancelledHeadline: 'Paire Nulle Annulée !',
       zeroCancelledDetail: (sym) => `Bravo ! (+${sym}) + (-${sym}) = 0.`,
       zeroCancelledSimple: 'Les blocs opposés se sont annulés.',
@@ -984,7 +989,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationBundle> = {
         },
         {
           title: 'Exercice 3 · Paires Nulles',
-          prompt: 'Simplifiez l’espace de travail en annulant les blocs opposés.',
+          prompt: 'Simplifiez (2x² - x² - x + 1 - 1) sur votre espace :\nannulez chaque paire opposée (+ / -) jusqu’à ce qu’il n’en reste aucune, puis Vérifier.',
         },
         {
           title: 'Exercice 4 · Construire (x + 1)²',
@@ -1170,6 +1175,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationBundle> = {
       workspacePrefix: 'Dein Bereich:',
       readyHeadline: 'Bereit zum Bauen',
       readyBody: 'Ziehe oder tippe Blöcke aus der Ablage, um sie zu addieren oder subtrahieren.',
+      readyZeroPairBody: 'Tippe einen Block mit Gegenteil an, ziehe Gegensätze zusammen oder drücke Paare Kürzen.',
       zeroCancelledHeadline: 'Nullpaar Gelöscht!',
       zeroCancelledDetail: (sym) => `Super! (+${sym}) + (-${sym}) = 0.`,
       zeroCancelledSimple: 'Gegensätzliche Blöcke haben sich aufgehoben.',
@@ -1214,7 +1220,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationBundle> = {
         },
         {
           title: 'Übung 3 · Nullpaare Kürzen',
-          prompt: 'Vereinfache die Fläche durch Ausgleichen gegensätzlicher Blöcke.',
+          prompt: 'Vereinfache (2x² - x² - x + 1 - 1) auf deinem Bereich:\nkürze jedes gegensätzliche (+ / -)-Paar bis keins übrig ist, dann Prüfen.',
         },
         {
           title: 'Übung 4 · Baue (x + 1)²',
@@ -1400,6 +1406,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationBundle> = {
       workspacePrefix: 'Seu espaço:',
       readyHeadline: 'Pronto para Construir',
       readyBody: 'Arraste ou toque nos blocos da bandeja para somar ou subtrair na bancada.',
+      readyZeroPairBody: 'Toque num bloco com o seu oposto, junte blocos opostos ou prima Anular Pares.',
       zeroCancelledHeadline: 'Par Nulo Anulado!',
       zeroCancelledDetail: (sym) => `Muito bem! (+${sym}) + (-${sym}) = 0.`,
       zeroCancelledSimple: 'Blocos opostos anularam-se, restando apenas termos semelhantes.',
@@ -1444,7 +1451,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationBundle> = {
         },
         {
           title: 'Exercício 3 · Anular Pares Nulos',
-          prompt: 'Simplifique o espaço equilibrando e anulando blocos opostos.',
+          prompt: 'Simplifique (2x² - x² - x + 1 - 1) na bancada:\nanule todos os pares opostos (+ / -) até não restar nenhum e prima Verificar.',
         },
         {
           title: 'Exercício 4 · Construa (x + 1)²',

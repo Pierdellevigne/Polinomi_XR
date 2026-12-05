@@ -5,6 +5,7 @@ import {
   EXERCISES,
   evaluateExerciseAttempt,
   formatPolynomial,
+  formatWorkspaceRaw,
   getLocalizedRule,
   hasUncancelledZeroPairs,
   sumWorkspaceBlocks,
@@ -465,9 +466,10 @@ export class ExerciseWindow extends xb.Script {
       solved: false,
     };
 
+    const readyMsg = ex.hintTopic === 'zeroPair' ? t.readyZeroPairBody : t.readyBody;
     this.feedbackHeadline.text = t.readyHeadline;
     this.feedbackHeadline.style.color = EDU_PALETTE.titleText;
-    this.feedbackBody.text = `${t.readyBody}\n${t.targetHiddenNote}`;
+    this.feedbackBody.text = `${readyMsg}\n${t.targetHiddenNote}`;
     this.feedbackPanel.style.backgroundColor = EDU_PALETTE.subPanelBg;
     this.feedbackPanel.style.borderColor = EDU_PALETTE.subPanelBorder;
 
@@ -787,9 +789,11 @@ export class ExerciseWindow extends xb.Script {
   private updateExpressionReadout(): void {
     if (this.demoActive) return;
     const t = getBundle(this.lang).exercise;
-    const sum = sumWorkspaceBlocks(this.state.workspaceBlocks);
-    this.currentExprText.text = `${t.workspacePrefix} ${formatPolynomial(sum)}`;
     const hasPairs = hasUncancelledZeroPairs(this.state.workspaceBlocks);
+    const expr = hasPairs
+      ? formatWorkspaceRaw(this.state.workspaceBlocks)
+      : formatPolynomial(sumWorkspaceBlocks(this.state.workspaceBlocks));
+    this.currentExprText.text = `${t.workspacePrefix} ${expr}`;
     this.simplifyBtn.setDisabledState(!hasPairs);
   }
 
@@ -1137,8 +1141,9 @@ export class ExerciseWindow extends xb.Script {
     this.updateExpressionReadout();
 
     if (this.feedbackState === 'ready') {
+      const readyMsg = ex.hintTopic === 'zeroPair' ? t.readyZeroPairBody : t.readyBody;
       this.feedbackHeadline.text = t.readyHeadline;
-      this.feedbackBody.text = `${t.readyBody}\n${t.targetHiddenNote}`;
+      this.feedbackBody.text = `${readyMsg}\n${t.targetHiddenNote}`;
     } else if (this.feedbackState === 'zeroCancelled') {
       this.feedbackHeadline.text = t.zeroCancelledHeadline;
       this.feedbackBody.text = this.lastZeroCancelledSym

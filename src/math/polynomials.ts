@@ -453,9 +453,10 @@ export const EXERCISES: ExerciseSpec[] = [
   {
     id: 'ex3',
     title: 'Exercise 3 · Cancel Zero Pairs',
-    prompt: 'Simplify the workspace by balancing and cancelling opposite positive and negative blocks.',
+    prompt:
+      'Simplify (2x² - x² - x + 1 - 1) on your workspace:\ncancel every opposite (+ / -) pair until none remain, then press Check.',
     hintTopic: 'zeroPair',
-    target: {x3: 0, x2: 1, x1: -1, c0: 1},
+    target: {x3: 0, x2: 1, x1: -1, c0: 0},
     initialBlocks: [
       {term: 'x2', sign: 1, count: 1, position: [-0.14, 0, -0.04]},
       {term: 'x2', sign: 1, count: 1, position: [-0.02, 0, -0.04]},
@@ -545,6 +546,41 @@ export function sumWorkspaceBlocks(blocks: WorkspaceBlockState[]): PolynomialCoe
   return total;
 }
 
+export function formatWorkspaceRaw(blocks: WorkspaceBlockState[]): string {
+  const pos: Record<TermKey, number> = {x3: 0, x2: 0, x1: 0, c0: 0};
+  const neg: Record<TermKey, number> = {x3: 0, x2: 0, x1: 0, c0: 0};
+  for (const b of blocks) {
+    if (b.sign > 0) pos[b.term] += b.count;
+    else neg[b.term] += b.count;
+  }
+
+  const parts: string[] = [];
+  const terms: Array<{key: TermKey; suffix: string}> = [
+    {key: 'x3', suffix: 'x³'},
+    {key: 'x2', suffix: 'x²'},
+    {key: 'x1', suffix: 'x'},
+    {key: 'c0', suffix: ''},
+  ];
+
+  const pushTerm = (signedCount: number, suffix: string) => {
+    if (signedCount === 0) return;
+    const abs = Math.abs(signedCount);
+    const mag = suffix === '' ? String(abs) : abs === 1 ? suffix : `${abs}${suffix}`;
+    if (parts.length === 0) {
+      parts.push(signedCount < 0 ? `-${mag}` : mag);
+    } else {
+      parts.push(signedCount < 0 ? ` - ${mag}` : ` + ${mag}`);
+    }
+  };
+
+  for (const {key, suffix} of terms) {
+    pushTerm(pos[key], suffix);
+    pushTerm(-neg[key], suffix);
+  }
+
+  return parts.length > 0 ? parts.join('') : '0';
+}
+
 export function hasUncancelledZeroPairs(blocks: WorkspaceBlockState[]): boolean {
   const pos: Record<TermKey, number> = {x3: 0, x2: 0, x1: 0, c0: 0};
   const neg: Record<TermKey, number> = {x3: 0, x2: 0, x1: 0, c0: 0};
@@ -590,6 +626,17 @@ export function evaluateExerciseAttempt(
   const current = sumWorkspaceBlocks(blocks);
   const target = exercise.target;
 
+  // On zero-pair simplification exercises, require cancelling opposite blocks first
+  if (exercise.hintTopic === 'zeroPair' && hasUncancelledZeroPairs(blocks)) {
+    return {
+      matched: false,
+      tone: 'tip',
+      headline: t.lookZeroPairsHeadline,
+      message: t.lookZeroPairsBody,
+      rulePopup: getLocalizedRule('zeroPair', lang),
+    };
+  }
+
   if (polynomialsEqual(current, target)) {
     const praise = t.praiseLines[exercise.id.charCodeAt(exercise.id.length - 1) % t.praiseLines.length];
     return {
@@ -601,7 +648,7 @@ export function evaluateExerciseAttempt(
     };
   }
 
-  // Check if opposite zero pairs exist first — great conceptual nudge
+  // Check if opposite zero pairs exist — great conceptual nudge
   if (hasUncancelledZeroPairs(blocks)) {
     return {
       matched: false,
